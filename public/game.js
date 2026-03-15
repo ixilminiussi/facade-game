@@ -1,0 +1,1482 @@
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+// ============================================================
+// CONSTANTS
+// ============================================================
+const CARD_W = 120, CARD_H = 170, CARD_R = 9, SLOT_PAD = 14, ROW_SLOTS = 8;
+const MOD_W = 110, MOD_H = 155;
+const FONT = "'Chakra Petch', sans-serif";
+const FONT_TITLE = "'Russo One', sans-serif";
+
+// ============================================================
+// JUICE — screen shake, particles, glow
+// ============================================================
+let screenShakeAmount = 0;
+let screenShakeDecay = 0.9;
+let particles = []; // { x, y, vx, vy, life, maxLife, size, color }
+
+function addScreenShake(amount) {
+  screenShakeAmount = Math.max(screenShakeAmount, amount);
+}
+
+function spawnParticleBurst(x, y, count, color, speed) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = (Math.random() * 0.5 + 0.5) * (speed || 3);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd - 1,
+      life: 1,
+      maxLife: 0.4 + Math.random() * 0.4,
+      size: 2 + Math.random() * 4,
+      color: color || "#fff",
+    });
+  }
+}
+
+function spawnScoreChips(x, y, value) {
+  const color = value >= 0 ? "#2ecc71" : "#e74c3c";
+  const count = Math.min(Math.abs(value) * 4 + 5, 30);
+  spawnParticleBurst(x, y, count, color, 4);
+  if (Math.abs(value) >= 3) addScreenShake(4 + Math.abs(value));
+}
+
+function updateParticles(dt) {
+  const dtSec = dt / 1000;
+  const alive = [];
+  for (const p of particles) {
+    p.life -= dtSec / p.maxLife;
+    if (p.life <= 0) continue;
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.15; // gravity
+    alive.push(p);
+  }
+  particles = alive;
+
+  screenShakeAmount *= screenShakeDecay;
+  if (screenShakeAmount < 0.3) screenShakeAmount = 0;
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================
+// CARD DESCRIPTIONS
+// ============================================================
+const CARD_DESC = {
+  furniture:    { name: "Furniture", desc: "Worth its face value in points." },
+  cascade:      { name: "Cascade-Couture", desc: "For every card in sequence of the same color to its left, add one more point than before.\nEx: 2 same-color left = +1+2, 3 = +1+2+3." },
+  ensemble:     { name: "Elegant-Ensemble", desc: "Add 2 points per neighbor of the same color.\nRemove 1 point per neighbor of a different color." },
+  grand:        { name: "Grand-Design", desc: "Add 2 points per second-neighbor of the same color.\nRemove 1 per second-neighbor of different color." },
+  showstopper:  { name: "Showstopper", desc: "Discard its neighbors when counting points.\nShowstoppers do not affect one another." },
+  masterpiece:  { name: "Masterpiece", desc: "Add one point per card of the same color you own." },
+  mirror:       { name: "Mirror", desc: "Copies the color, points, and ability of the card facing it on the opponent's board." },
+  chameleon:    { name: "Chameleon", desc: "Counts as all three colors at once." },
+};
+const MOD_DESC = {
+  switcharoo:   { name: "Switcharoo", desc: "Swap two neighboring cards on any board." },
+  blanket:      { name: "Blanket", desc: "Place on top of a card to cancel it. Moves with the card." },
+  renovations:  { name: "Renovations", desc: "Swap the two cards closest to the ends on any board." },
+  yard_sale:    { name: "Yard Sale", desc: "Move every card one position clockwise across both boards." },
+  trade:        { name: "Trade", desc: "Swap two facing cards between both boards." },
+};
+
+// ============================================================
+// IMAGE LOADING
+// ============================================================
+const cardImages = {}, modImages = {};
+const cardBackImg = new Image(); cardBackImg.src = "/assets/ty-back.png";
+const modBackImg = new Image(); modBackImg.src = "/assets/but-back.png";
+let imagesLoaded = 0;
+const TOTAL_IMAGES = 32;
+function onImageLoad() { imagesLoaded++; if (imagesLoaded >= TOTAL_IMAGES) render(); }
+cardBackImg.onload = onImageLoad;
+modBackImg.onload = onImageLoad;
+for (let i = 0; i < 23; i++) {
+  const img = new Image();
+  img.src = `/assets/cards/card_${String(i).padStart(2, "0")}.png`;
+  img.onload = onImageLoad;
+  cardImages[i] = img;
+}
+for (const s of ["mod_00","mod_01","mod_02","mod_03","mod_05","mod_06","mod_07"]) {
+  const img = new Image();
+  img.src = `/assets/modifiers/${s}.png`;
+  img.onload = onImageLoad;
+  modImages[s] = img;
+}
+
+// ============================================================
+// TWEEN ENGINE
+// ============================================================
+// A tween: { x, y, targetX, targetY, startX, startY, t, duration, card?, isMod?, isBack?, scale?, alpha?, onDone? }
+let tweens = [];
+function addTween(opts) {
+  tweens.push({
+    x: opts.fromX, y: opts.fromY,
+    startX: opts.fromX, startY: opts.fromY,
+    targetX: opts.toX, targetY: opts.toY,
+    t: 0, duration: opts.duration || 350,
+    card: opts.card || null,
+    isMod: opts.isMod || false,
+    isBack: opts.isBack || false,
+    isModBack: opts.isModBack || false,
+    scale: opts.scale || 1,
+    alpha: opts.alpha ?? 1,
+    fadeOut: opts.fadeOut || false,
+    onDone: opts.onDone || null,
+  });
+}
+function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+
+// --- Floating text spawner ---
+function spawnFloat(vRow, slot, text, color, isBig) {
+  const r = getSlotRect(vRow, slot);
+  const cx = r.x + CARD_W / 2;
+  const cy = r.y - 10;
+  floatingTexts.push({
+    x: cx, y: cy,
+    text, color,
+    startTime: performance.now(),
+    duration: isBig ? 1200 : 800,
+    isBig: !!isBig,
+  });
+  // Juice: particles on score
+  const val = parseInt(text.replace(/[^-\d]/g, "")) || 0;
+  if (val !== 0) spawnScoreChips(cx, cy, val);
+  if (isBig) addScreenShake(6);
+}
+function updateTweens(dt) {
+  const alive = [];
+  for (const tw of tweens) {
+    tw.t += dt / tw.duration;
+    if (tw.t >= 1) {
+      tw.x = tw.targetX; tw.y = tw.targetY;
+      // Register landed card so it stays visible after tween ends
+      if (!tw.fadeOut && (tw.card || tw.isBack || tw.isModBack)) {
+        const key = tw.card ? tw.card.id : `back_${tw.targetX}_${tw.targetY}`;
+        landedCards.set(key, {
+          x: tw.targetX, y: tw.targetY,
+          card: tw.card, isMod: tw.isMod,
+          isBack: tw.isBack, isModBack: tw.isModBack,
+        });
+      }
+      if (tw.onDone) tw.onDone();
+    } else {
+      const e = easeOutCubic(tw.t);
+      tw.x = tw.startX + (tw.targetX - tw.startX) * e;
+      tw.y = tw.startY + (tw.targetY - tw.startY) * e;
+      if (tw.fadeOut) tw.alpha = 1 - tw.t;
+      alive.push(tw);
+    }
+  }
+  tweens = alive;
+}
+
+// ============================================================
+// CINEMATIC QUEUE
+// ============================================================
+// Steps: { action: fn, duration: ms }
+// action() is called at start of step; it can spawn tweens.
+// After duration ms, next step runs.
+let cineQueue = [];
+let cineTimer = 0;
+let cinePlaying = false;
+let cineStepStart = 0;
+let pendingState = null; // server state to apply after cinematic
+
+function queueStep(action, duration) {
+  cineQueue.push({ action, duration });
+}
+function queueWait(duration) {
+  cineQueue.push({ action: null, duration });
+}
+function startCinematic() {
+  if (cineQueue.length === 0) {
+    finishCinematic();
+    return;
+  }
+  cinePlaying = true;
+  runNextStep();
+}
+function runNextStep() {
+  if (cineQueue.length === 0) { finishCinematic(); return; }
+  const step = cineQueue.shift();
+  if (step.action) step.action();
+  cineStepStart = performance.now();
+  cineTimer = step.duration;
+}
+function updateCinematic(now) {
+  if (!cinePlaying) return;
+  if (now - cineStepStart >= cineTimer) {
+    runNextStep();
+  }
+}
+function finishCinematic() {
+  cinePlaying = false;
+  cineQueue = [];
+  landedCards.clear();
+  scoringOverlay = null;
+  liftedCard = null;
+  shakenCard = null;
+  runningTotal = null;
+  floatingTexts = [];
+  modRevealCard = null;
+  modTargeting = null;
+  if (pendingState) {
+    state = pendingState;
+    displayDeckCount = pendingState.deck;
+    // Sync display scores to server truth
+    if (pendingState.scores) {
+      displayScores[0] = pendingState.scores[0];
+      displayScores[1] = pendingState.scores[1];
+    }
+    pendingState = null;
+  }
+}
+
+// ============================================================
+// GAME STATE
+// ============================================================
+let state = {
+  deck: 0, rows: [Array(8).fill(null), [], Array(8).fill(null)],
+  middle: [], discard: [], phase: "waiting", round: 0, turnInRound: 0,
+  you: -1, currentPlayer: -1, modHand: [], opponentModCount: 0, events: [],
+  scores: [0, 0],
+};
+
+// Scoring visual state
+let scoringOverlay = null; // { roundTotal } for end-of-round summary, or null
+let liftedCard = null;     // { row (visual), slot, offsetY } — card currently lifted
+let shakenCard = null;      // { row (visual), slot, startTime } — card being shaken
+let runningTotal = null;    // { row (visual), slot, value } — accumulated score shown on lifted card
+let floatingTexts = [];     // { x, y, text, color, startTime, duration }
+let displayScores = [0, 0]; // animated score counters
+let scoreShake = [0, 0];    // shake amount per player
+// Display deck count (animated separately from state)
+let displayDeckCount = 0;
+let displayModDeckCount = 0;
+
+let dragging = null, mouseX = 0, mouseY = 0;
+let hoverCard = null;
+let hoverCardLast = null;
+let hoverSlide = 0;
+
+// Modifier targeting mode
+let modTargeting = null;
+let modRevealCard = null; // card being dramatically revealed // null or { mod, step, data }
+// step: "select_card" | "select_neighbor" | "select_row" | "select_slot" | "auto"
+// data: intermediate selections
+
+// Cards that have finished their tween and should be drawn at their final position
+// until the cinematic ends and the real state takes over.
+// Map of id → { x, y, card, isMod, isModBack }
+let landedCards = new Map();
+
+// ============================================================
+// WEBSOCKET
+// ============================================================
+const ws = new WebSocket(`ws://${location.host}/ws?room=default`);
+ws.onmessage = (e) => {
+  const msg = JSON.parse(e.data);
+  if (msg.type !== "state") return;
+
+  const events = msg.events || [];
+  if (events.length > 0 && !cinePlaying) {
+    pendingState = msg;
+    buildCinematic(events, msg);
+    startCinematic();
+    requestAnimationFrame(render);
+  } else if (!cinePlaying) {
+    // Animate middle cards sliding to new centered positions
+    const oldMiddle = state.middle || [];
+    const newMiddle = msg.middle || [];
+    if (oldMiddle.length !== newMiddle.length && newMiddle.length > 0) {
+      for (let i = 0; i < newMiddle.length; i++) {
+        const card = newMiddle[i];
+        // Find where this card was in the old middle
+        const oldIdx = oldMiddle.findIndex(c => c.id === card.id);
+        if (oldIdx >= 0) {
+          const from = getMiddleCardRect(oldIdx, oldMiddle.length);
+          const to = getMiddleCardRect(i, newMiddle.length);
+          if (Math.abs(from.x - to.x) > 1) {
+            addTween({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, duration: 250, card });
+          }
+        }
+      }
+    }
+    state = msg;
+    displayDeckCount = msg.deck;
+    if (msg.scores) { displayScores[0] = msg.scores[0]; displayScores[1] = msg.scores[1]; }
+    render();
+  }
+};
+
+function startModTargeting(mod) {
+  switch (mod.type) {
+    case "switcharoo":
+      modTargeting = { mod, step: "select_card", data: {} };
+      break;
+    case "blanket":
+      modTargeting = { mod, step: "select_card", data: {} };
+      break;
+    case "renovations":
+      modTargeting = { mod, step: "select_row", data: {} };
+      break;
+    case "trade":
+      modTargeting = { mod, step: "select_slot", data: {} };
+      break;
+    case "yard_sale":
+      // No targeting needed — send immediately
+      ws.send(JSON.stringify({ type: "play_modifier", modId: mod.id, targets: {} }));
+      modTargeting = null;
+      return;
+  }
+  render();
+}
+
+function cancelModTargeting() {
+  modTargeting = null;
+  render();
+}
+
+function getValidModTargets() {
+  // Returns array of { row (visual), slot } that are valid targets
+  if (!modTargeting) return [];
+  const mt = modTargeting;
+  const targets = [];
+
+  if (mt.mod.type === "switcharoo") {
+    if (mt.step === "select_card") {
+      // Any occupied card on either board that has at least one neighbor
+      for (const vr of [0, 2]) {
+        const dr = dataRow(vr);
+        for (let s = 0; s < 8; s++) {
+          if (!state.rows[dr][s]) continue;
+          const hasNeighbor = (s > 0 && state.rows[dr][s-1]) || (s < 7 && state.rows[dr][s+1]);
+          if (hasNeighbor) targets.push({ vr, slot: s });
+        }
+      }
+    } else if (mt.step === "select_neighbor") {
+      const { vr: selVr, slot: selSlot } = mt.data;
+      const dr = dataRow(selVr);
+      if (selSlot > 0 && state.rows[dr][selSlot - 1]) targets.push({ vr: selVr, slot: selSlot - 1 });
+      if (selSlot < 7 && state.rows[dr][selSlot + 1]) targets.push({ vr: selVr, slot: selSlot + 1 });
+    }
+  } else if (mt.mod.type === "blanket") {
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      for (let s = 0; s < 8; s++) {
+        if (state.rows[dr][s] && !state.rows[dr][s].blanketed) targets.push({ vr, slot: s });
+      }
+    }
+  } else if (mt.mod.type === "renovations") {
+    // Click any card — we use its row
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      let first = -1, last = -1;
+      for (let i = 0; i < 8; i++) if (state.rows[dr][i]) { first = i; break; }
+      for (let i = 7; i >= 0; i--) if (state.rows[dr][i]) { last = i; break; }
+      if (first >= 0 && first !== last) {
+        targets.push({ vr, slot: first });
+        targets.push({ vr, slot: last });
+      }
+    }
+  } else if (mt.mod.type === "trade") {
+    // Any slot with at least one card
+    for (let s = 0; s < 8; s++) {
+      if (state.rows[dataRow(0)][s] || state.rows[dataRow(2)][s]) {
+        targets.push({ vr: 0, slot: s });
+        targets.push({ vr: 2, slot: s });
+      }
+    }
+  }
+  return targets;
+}
+
+function handleModTargetClick(vr, slot) {
+  if (!modTargeting) return false;
+  const mt = modTargeting;
+  const dr = dataRow(vr);
+
+  if (mt.mod.type === "switcharoo") {
+    if (mt.step === "select_card") {
+      mt.data = { vr, slot };
+      mt.step = "select_neighbor";
+      render();
+      return true;
+    } else if (mt.step === "select_neighbor") {
+      const { vr: selVr, slot: selSlot } = mt.data;
+      const selDr = dataRow(selVr);
+      ws.send(JSON.stringify({ type: "play_modifier", modId: mt.mod.id, targets: { row: selDr, slotA: selSlot, slotB: slot } }));
+      modTargeting = null;
+      return true;
+    }
+  } else if (mt.mod.type === "blanket") {
+    ws.send(JSON.stringify({ type: "play_modifier", modId: mt.mod.id, targets: { row: dr, slot } }));
+    modTargeting = null;
+    return true;
+  } else if (mt.mod.type === "renovations") {
+    ws.send(JSON.stringify({ type: "play_modifier", modId: mt.mod.id, targets: { row: dr } }));
+    modTargeting = null;
+    return true;
+  } else if (mt.mod.type === "trade") {
+    ws.send(JSON.stringify({ type: "play_modifier", modId: mt.mod.id, targets: { slot } }));
+    modTargeting = null;
+    return true;
+  }
+  return false;
+}
+
+function isMyTurn() {
+  return (state.phase === "picking" || state.phase === "modifiers") && state.you === state.currentPlayer;
+}
+function isPickingPhase() { return state.phase === "picking"; }
+function isModPhase() { return state.phase === "modifiers"; }
+
+// ============================================================
+// BUILD CINEMATIC FROM EVENTS
+// ============================================================
+function buildCinematic(events, finalState) {
+  let middleCount = (state.middle || []).length; // track middle size through events
+  for (const ev of events) {
+    switch (ev.type) {
+      case "shuffle_deck":
+        displayDeckCount = 23;
+        queueStep(() => { /* shuffle wobble handled in render */ }, 600);
+        break;
+
+      case "remove_cards":
+        queueStep(() => {
+          const deckPos = getDeckRect();
+          for (let i = 0; i < (ev.cards || []).length; i++) {
+            setTimeout(() => {
+              displayDeckCount--;
+              addTween({
+                fromX: deckPos.x, fromY: deckPos.y,
+                toX: -CARD_W - 50, toY: deckPos.y + (i - 1) * 30,
+                duration: 500, isBack: true, fadeOut: true,
+              });
+            }, i * 150);
+          }
+        }, 700);
+        break;
+
+      case "shuffle_modifiers":
+        displayModDeckCount = 7;
+        queueStep(() => {}, 400);
+        break;
+
+      case "remove_modifier":
+        queueStep(() => {
+          displayModDeckCount--;
+          const modDeckPos = getModDeckRect();
+          addTween({
+            fromX: modDeckPos.x, fromY: modDeckPos.y,
+            toX: -MOD_W - 50, toY: modDeckPos.y,
+            duration: 500, isModBack: true, fadeOut: true,
+          });
+        }, 600);
+        break;
+
+      case "deal_modifiers": {
+        const yourCards = ev.yourCards || [];
+        const oppCount = ev.opponentCount || 0;
+        queueStep(() => {
+          const modDeckPos = getModDeckRect();
+          // Deal to you (bottom)
+          for (let i = 0; i < yourCards.length; i++) {
+            setTimeout(() => {
+              displayModDeckCount--;
+              const target = getModHandRect(i, yourCards.length);
+              addTween({
+                fromX: modDeckPos.x, fromY: modDeckPos.y,
+                toX: target.x, toY: target.y,
+                duration: 400, card: yourCards[i], isMod: true,
+              });
+            }, i * 120);
+          }
+          // Deal to opponent (top)
+          for (let i = 0; i < oppCount; i++) {
+            setTimeout(() => {
+              displayModDeckCount--;
+              const target = getOpponentModRect();
+              addTween({
+                fromX: modDeckPos.x, fromY: modDeckPos.y,
+                toX: target.x - i * 3, toY: target.y - i * 3,
+                duration: 400, isModBack: true,
+              });
+            }, (yourCards.length + i) * 120);
+          }
+        }, yourCards.length * 120 + oppCount * 120 + 300);
+        break;
+      }
+
+      case "deal_middle": {
+        const cards = ev.cards || [];
+        queueStep(() => {
+          const deckPos = getDeckRect();
+          for (let i = 0; i < cards.length; i++) {
+            setTimeout(() => {
+              displayDeckCount--;
+              const target = getMiddleCardRect(i, cards.length);
+              addTween({
+                fromX: deckPos.x, fromY: deckPos.y,
+                toX: target.x, toY: target.y,
+                duration: 350, card: cards[i],
+              });
+            }, i * 100);
+          }
+        }, cards.length * 100 + 400);
+        break;
+      }
+
+      case "card_placed": {
+        const { card, fromMiddleIdx, row: serverRow, slot } = ev;
+        const countAtPick = middleCount;
+        middleCount--;
+        queueStep(() => {
+          const from = getMiddleCardRect(fromMiddleIdx, countAtPick);
+          const to = getSlotRect(visualRow(serverRow), slot);
+          addTween({
+            fromX: from.x, fromY: from.y,
+            toX: to.x, toY: to.y,
+            duration: 350, card,
+          });
+        }, 450);
+        break;
+      }
+
+      case "discard_remaining": {
+        const { card } = ev;
+        queueStep(() => {
+          // Animate from first middle position to discard pile
+          const from = getMiddleCardRect(0);
+          const to = getDiscardRect(finalState.discard ? finalState.discard.length - 1 : 0);
+          addTween({
+            fromX: from.x, fromY: from.y,
+            toX: to.x, toY: to.y,
+            duration: 400, card,
+          });
+        }, 500);
+        break;
+      }
+
+      case "scoring": {
+        const sc = ev.scores;
+        const you = finalState.you;
+        const yourScores = sc.players[you];
+        const oppScores = sc.players[1 - you];
+
+        // Score each board: yours (visual row 2) then opponent (visual row 0)
+        for (const [scores, vRow] of [[yourScores, 2], [oppScores, 0]]) {
+          for (let i = 0; i < 8; i++) {
+            const cs = scores.cardScores[i];
+            if (!cs) continue;
+
+            if (cs.discarded) {
+              // Discarded animation — shake the showstopper that caused it
+              ((slot, cardScore, row) => {
+                const killerSlot = cardScore.discardedBy;
+                queueStep(() => {
+                  // Shake the showstopper
+                  if (killerSlot >= 0) {
+                    shakenCard = { row, slot: killerSlot, startTime: performance.now() };
+                  }
+                  spawnFloat(row, slot, "DISCARDED", "#e74c3c");
+                  addScreenShake(3);
+                }, 500);
+                queueStep(() => { shakenCard = null; }, 100);
+              })(i, cs, vRow);
+              continue;
+            }
+
+            // Lift the card
+            ((slot, cardScore, row) => {
+              const contribs = cardScore.contributions || [];
+
+              // Step 1: lift
+              queueStep(() => {
+                liftedCard = { row, slot, offsetY: -30 };
+                runningTotal = { row, slot, value: 0 };
+              }, 200);
+
+              // Step 2+: each contribution
+              for (let ci = 0; ci < contribs.length; ci++) {
+                ((contrib, idx) => {
+                  queueStep(() => {
+                    const srcRow = row;
+                    const srcSlot = contrib.sourceSlot;
+                    shakenCard = { row: srcRow, slot: srcSlot, startTime: performance.now() };
+                    const valStr = contrib.value >= 0 ? `+${contrib.value}` : `${contrib.value}`;
+                    const color = contrib.value >= 0 ? "#2ecc71" : "#e74c3c";
+                    spawnFloat(srcRow, srcSlot, valStr, color);
+                    runningTotal.value += contrib.value;
+                    // Update displayed score and shake it
+                    const playerIdx = row === 2 ? state.you : (1 - state.you);
+                    displayScores[playerIdx] += contrib.value;
+                    scoreShake[playerIdx] = 8;
+                  }, 450);
+                  // Clear shake
+                  queueStep(() => { shakenCard = null; }, 50);
+                })(contribs[ci], ci);
+              }
+
+              // Step final: show total, lower card
+              queueStep(() => {
+                const color = runningTotal.value >= 0 ? "#2ecc71" : "#e74c3c";
+                spawnFloat(row, slot, `= ${runningTotal.value}`, color, true);
+              }, 600);
+              queueStep(() => {
+                liftedCard = null;
+                runningTotal = null;
+              }, 200);
+            })(i, cs, vRow);
+          }
+        }
+
+        // Brief pause after scoring, then continue
+        queueWait(400);
+        break;
+      }
+
+      case "modifier_reveal": {
+        // Big dramatic reveal of the modifier card
+        const { card: revealCard } = ev;
+        queueStep(() => {
+          modRevealCard = revealCard;
+          addScreenShake(8);
+          spawnParticleBurst(canvas.width / 2, canvas.height / 2, 25, "#f1c40f", 4);
+        }, 1200);
+        queueStep(() => { modRevealCard = null; }, 100);
+        break;
+      }
+
+      case "modifier_effect": {
+        const eff = ev;
+        switch (eff.modType) {
+          case "switcharoo": {
+            const vA = visualRow(eff.row);
+            queueStep(() => {
+              // Animate cards swapping
+              const rA = getSlotRect(vA, eff.slotA);
+              const rB = getSlotRect(vA, eff.slotB);
+              if (eff.cardA) addTween({ fromX: rB.x, fromY: rB.y, toX: rA.x, toY: rA.y, duration: 400, card: eff.cardA });
+              if (eff.cardB) addTween({ fromX: rA.x, fromY: rA.y, toX: rB.x, toY: rB.y, duration: 400, card: eff.cardB });
+              addScreenShake(4);
+            }, 500);
+            break;
+          }
+          case "blanket": {
+            const vr = visualRow(eff.row);
+            queueStep(() => {
+              const r = getSlotRect(vr, eff.slot);
+              spawnFloat(vr, eff.slot, "COVERED", "#888");
+              addScreenShake(3);
+            }, 500);
+            break;
+          }
+          case "renovations": {
+            const vr = visualRow(eff.row);
+            queueStep(() => {
+              const rA = getSlotRect(vr, eff.slotA);
+              const rB = getSlotRect(vr, eff.slotB);
+              if (eff.cardA) addTween({ fromX: rB.x, fromY: rB.y, toX: rA.x, toY: rA.y, duration: 500, card: eff.cardA });
+              if (eff.cardB) addTween({ fromX: rA.x, fromY: rA.y, toX: rB.x, toY: rB.y, duration: 500, card: eff.cardB });
+              addScreenShake(5);
+            }, 600);
+            break;
+          }
+          case "trade": {
+            queueStep(() => {
+              const rTop = getSlotRect(visualRow(0), eff.slot);
+              const rBot = getSlotRect(visualRow(2), eff.slot);
+              if (eff.cardA) addTween({ fromX: rBot.x, fromY: rBot.y, toX: rTop.x, toY: rTop.y, duration: 450, card: eff.cardA });
+              if (eff.cardB) addTween({ fromX: rTop.x, fromY: rTop.y, toX: rBot.x, toY: rBot.y, duration: 450, card: eff.cardB });
+              addScreenShake(5);
+            }, 550);
+            break;
+          }
+          case "yard_sale": {
+            queueStep(() => {
+              addScreenShake(8);
+              spawnParticleBurst(canvas.width / 2, canvas.height / 2, 30, "#d4a017", 5);
+              // Animate all cards shifting — complex, just shake the whole board
+            }, 800);
+            break;
+          }
+        }
+        // After modifier effect animation, sync board state so scoring reads correct cards
+        queueStep(() => {
+          if (pendingState) {
+            state.rows[0] = [...pendingState.rows[0]];
+            state.rows[2] = [...pendingState.rows[2]];
+          }
+          landedCards.clear();
+        }, 50);
+        break;
+      }
+
+      case "modifier_skipped":
+        queueWait(200);
+        break;
+    }
+  }
+}
+
+// ============================================================
+// LAYOUT
+// ============================================================
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  render();
+}
+window.addEventListener("resize", resize);
+
+function boardLeft() {
+  return (canvas.width - ROW_SLOTS * (CARD_W + SLOT_PAD) + SLOT_PAD) / 2;
+}
+// Visual row: 0=top (opponent), 1=middle, 2=bottom (you)
+// Data row: 0=P2 board, 2=P1 board
+// For P1 (you=0): data row 2 is your board → visual bottom (2), data row 0 → visual top (0) — no swap
+// For P2 (you=1): data row 0 is your board → visual bottom (2), data row 2 → visual top (0) — swap
+function visualRow(dataRow) {
+  if (dataRow === 1) return 1; // middle never swaps
+  const you = (cinePlaying && pendingState) ? pendingState.you : state.you;
+  if (you === 1) return dataRow === 0 ? 2 : 0; // swap for P2
+  return dataRow;
+}
+function dataRow(visualR) {
+  if (visualR === 1) return 1;
+  const you = (cinePlaying && pendingState) ? pendingState.you : state.you;
+  if (you === 1) return visualR === 0 ? 2 : 0;
+  return visualR;
+}
+function getRowY(ri) {
+  const gap = 16;
+  const totalH = 3 * CARD_H + 2 * gap;
+  const top = (canvas.height - totalH) / 2;
+  if (ri === 0) return top;
+  if (ri === 1) return top + CARD_H + gap;
+  return top + 2 * (CARD_H + gap);
+}
+function getSlotRect(row, slot) {
+  // row here is VISUAL row
+  return { x: boardLeft() + slot * (CARD_W + SLOT_PAD), y: getRowY(row), w: CARD_W, h: CARD_H };
+}
+function getDeckRect() {
+  return { x: boardLeft() - CARD_W - 40, y: getRowY(1), w: CARD_W, h: CARD_H };
+}
+function getModDeckRect() {
+  const dr = getDeckRect();
+  return { x: dr.x, y: dr.y - MOD_H - 20, w: MOD_W, h: MOD_H };
+}
+function getMiddleCardRect(i, total) {
+  // Center dynamically based on how many cards are currently in the middle
+  const n = total !== undefined ? total : (cinePlaying ? (state.middle || []).length : (state.middle || []).length);
+  const count = Math.max(n, 1);
+  const boardW = ROW_SLOTS * (CARD_W + SLOT_PAD) - SLOT_PAD;
+  const middleW = count * (CARD_W + SLOT_PAD) - SLOT_PAD;
+  const offsetX = (boardW - middleW) / 2;
+  return { x: boardLeft() + offsetX + i * (CARD_W + SLOT_PAD), y: getRowY(1), w: CARD_W, h: CARD_H };
+}
+function getDiscardRect(stackIdx) {
+  const rightEdge = boardLeft() + ROW_SLOTS * (CARD_W + SLOT_PAD) + 20;
+  const offset = Math.min(stackIdx || 0, 10) * 2;
+  return { x: rightEdge + offset, y: getRowY(1), w: CARD_W, h: CARD_H };
+}
+function getModHandRect(i, total) {
+  const n = total || (state.modHand || []).length;
+  const totalW = n * (MOD_W + 8) - 8;
+  const startX = (canvas.width - totalW) / 2;
+  return { x: startX + i * (MOD_W + 8), y: canvas.height - MOD_H - 20, w: MOD_W, h: MOD_H };
+}
+function getOpponentModRect() {
+  return { x: canvas.width - MOD_W - 30, y: 50, w: MOD_W, h: MOD_H };
+}
+
+// ============================================================
+// DRAWING PRIMITIVES
+// ============================================================
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+function clipDraw(x, y, w, h, r, img) {
+  ctx.save(); roundRect(x, y, w, h, r); ctx.clip();
+  ctx.drawImage(img, x, y, w, h); ctx.restore();
+}
+function drawCard(x, y, card, dimmed) {
+  const img = cardImages[card.sprite];
+  ctx.globalAlpha = dimmed ? 0.4 : 1;
+  if (img && img.complete) clipDraw(x, y, CARD_W, CARD_H, CARD_R, img);
+  else { ctx.fillStyle = "#555"; roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.fill(); }
+  ctx.globalAlpha = 1;
+}
+function drawModCard(x, y, mod, dimmed) {
+  const img = modImages[mod.sprite];
+  ctx.globalAlpha = dimmed ? 0.5 : 1;
+  if (img && img.complete) clipDraw(x, y, MOD_W, MOD_H, 5, img);
+  else { ctx.fillStyle = "#444"; roundRect(x, y, MOD_W, MOD_H, 5); ctx.fill(); }
+  ctx.globalAlpha = 1;
+}
+function drawCardBack(x, y) {
+  if (cardBackImg.complete) clipDraw(x, y, CARD_W, CARD_H, CARD_R, cardBackImg);
+  else { ctx.fillStyle = "#2c2c54"; roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.fill(); }
+}
+function drawModBack(x, y) {
+  if (modBackImg.complete) clipDraw(x, y, MOD_W, MOD_H, 5, modBackImg);
+  else { ctx.fillStyle = "#333"; roundRect(x, y, MOD_W, MOD_H, 5); ctx.fill(); }
+}
+function drawSlot(x, y) {
+  ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]); roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function wrapText(text, x, y, maxW, lh) {
+  for (const para of text.split("\n")) {
+    let line = "";
+    for (const word of para.split(" ")) {
+      const test = line + (line ? " " : "") + word;
+      if (ctx.measureText(test).width > maxW && line) {
+        ctx.fillText(line, x, y); y += lh; line = word;
+      } else line = test;
+    }
+    ctx.fillText(line, x, y); y += lh;
+  }
+}
+
+// ============================================================
+// MAIN RENDER
+// ============================================================
+let lastFrame = performance.now();
+let shuffleAnimTime = 0; // >0 during shuffle wobble
+
+function render(now) {
+  if (!now) now = performance.now();
+  const dt = now - lastFrame;
+  lastFrame = now;
+
+  updateTweens(dt);
+  updateCinematic(now);
+  updateParticles(dt);
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#1a1a2e";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Screen shake
+  ctx.save();
+  if (screenShakeAmount > 0.5) {
+    const sx = (Math.random() - 0.5) * screenShakeAmount * 2;
+    const sy = (Math.random() - 0.5) * screenShakeAmount * 2;
+    ctx.translate(sx, sy);
+  }
+
+  const s = cinePlaying ? (pendingState || state) : state;
+
+  // --- Status bar ---
+  ctx.textAlign = "center"; ctx.font = "bold 18px " + FONT + "";
+  const sy = 30;
+  if (cinePlaying) {
+    ctx.fillStyle = "#aaa"; ctx.fillText("Setting up...", canvas.width / 2, sy);
+  } else if (s.phase === "waiting") {
+    ctx.fillStyle = "#e0e0e0"; ctx.fillText("Waiting for opponent... (open another tab)", canvas.width / 2, sy);
+  } else if (s.phase === "done") {
+    ctx.fillStyle = "#f1c40f"; ctx.fillText("Game over!", canvas.width / 2, sy);
+  } else if (s.phase === "modifiers") {
+    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4 — Modifier phase`, canvas.width / 2 - 100, sy);
+    ctx.font = "bold 18px " + FONT + "";
+    if (isMyTurn()) { ctx.fillStyle = "#d4a017"; ctx.fillText("Play or skip a modifier", canvas.width / 2 + 140, sy); }
+    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent choosing modifier...", canvas.width / 2 + 140, sy); }
+  } else if (s.phase === "picking") {
+    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4`, canvas.width / 2 - 150, sy);
+    const pl = 4 - s.turnInRound;
+    ctx.font = "14px " + FONT + ""; ctx.fillStyle = "#999";
+    ctx.fillText(`${pl} pick${pl !== 1 ? "s" : ""} left`, canvas.width / 2 - 150, sy + 20);
+    ctx.font = "bold 18px " + FONT + "";
+    if (isMyTurn()) { ctx.fillStyle = "#2ecc71"; ctx.fillText("Your turn — pick a card", canvas.width / 2 + 50, sy); }
+    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent's turn...", canvas.width / 2 + 50, sy); }
+  }
+
+  // Collect tween card IDs to avoid double-drawing
+  const tweenIds = new Set(tweens.filter(t => t.card).map(t => t.card.id));
+
+  // --- Board slots + cards ---
+  const boardSrc = cinePlaying ? state : s;
+  for (const vr of [0, 2]) {
+    const dr = dataRow(vr);
+    for (let sl = 0; sl < ROW_SLOTS; sl++) {
+      const r = getSlotRect(vr, sl);
+      drawSlot(r.x, r.y);
+      const card = boardSrc.rows[dr] ? boardSrc.rows[dr][sl] : null;
+      if (!card || tweenIds.has(card.id)) continue;
+
+      let dx = 0, dy = 0;
+
+      // Lifted card — raise up with glow
+      const isLifted = liftedCard && liftedCard.row === vr && liftedCard.slot === sl;
+      if (isLifted) {
+        dy = liftedCard.offsetY;
+        // Draw glow behind card
+        ctx.save();
+        ctx.shadowColor = "#f1c40f";
+        ctx.shadowBlur = 25;
+        ctx.fillStyle = "rgba(241, 196, 15, 0.15)";
+        roundRect(r.x - 4, r.y + dy - 4, CARD_W + 8, CARD_H + 8, CARD_R + 3);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Shaken card wobble — more aggressive
+      if (shakenCard && shakenCard.row === vr && shakenCard.slot === sl) {
+        const elapsed = now - shakenCard.startTime;
+        const wobble = Math.sin(elapsed * 0.04) * 6 * Math.max(0, 1 - elapsed / 350);
+        dx = wobble;
+      }
+
+      drawCard(r.x + dx, r.y + dy, card, false);
+
+      // Draw blanket card face on top of blanketed cards
+      if (card.blanketed === true && card.blanketSprite) {
+        const bImg = modImages[card.blanketSprite];
+        if (bImg && bImg.complete) {
+          ctx.globalAlpha = 0.92;
+          clipDraw(r.x + dx + (CARD_W - MOD_W) / 2, r.y + dy + (CARD_H - MOD_H) / 2, MOD_W, MOD_H, 5, bImg);
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // Running total badge on lifted card (Balatro-style chip)
+      if (runningTotal && runningTotal.row === vr && runningTotal.slot === sl) {
+        const bx = r.x + CARD_W / 2;
+        const by = r.y + dy - 24;
+        const val = runningTotal.value;
+        const label = val >= 0 ? `+${val}` : `${val}`;
+        const chipColor = val >= 0 ? "#2ecc71" : "#e74c3c";
+        const chipDark = val >= 0 ? "#1a9c58" : "#b62d3a";
+
+        ctx.save();
+        ctx.font = "bold 24px " + FONT_TITLE;
+        const tw3 = ctx.measureText(label).width + 28;
+        // Chip shadow
+        ctx.fillStyle = "rgba(0,0,0,0.5)";
+        roundRect(bx - tw3 / 2 + 2, by - 16 + 2, tw3, 34, 8); ctx.fill();
+        // Chip body
+        ctx.fillStyle = chipDark;
+        roundRect(bx - tw3 / 2, by - 16, tw3, 34, 8); ctx.fill();
+        ctx.fillStyle = chipColor;
+        roundRect(bx - tw3 / 2 + 2, by - 16, tw3 - 2, 32, 7); ctx.fill();
+        // Text
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.shadowColor = chipDark; ctx.shadowBlur = 4;
+        ctx.fillText(label, bx, by + 10);
+        ctx.restore();
+      }
+    }
+  }
+
+  // --- Modifier targeting highlights ---
+  if (modTargeting) {
+    const validTargets = getValidModTargets();
+    const pulse = 0.5 + 0.3 * Math.sin(now * 0.005);
+    for (const t of validTargets) {
+      const r = getSlotRect(t.vr, t.slot);
+      ctx.save();
+      ctx.strokeStyle = `rgba(241, 196, 15, ${pulse})`;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = "#f1c40f"; ctx.shadowBlur = 15;
+      roundRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, CARD_R + 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // Dim non-target areas
+    // Show targeting prompt
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    const promptY = getRowY(1) + CARD_H + 20;
+    ctx.font = "bold 18px " + FONT;
+    ctx.textAlign = "center"; ctx.fillStyle = "#f1c40f";
+    const prompts = {
+      select_card: "Select a card",
+      select_neighbor: "Select a neighbor to swap with",
+      select_row: "Select a card on the row to affect",
+      select_slot: "Select a column to trade",
+    };
+    ctx.fillText(prompts[modTargeting.step] || "Select target", canvas.width / 2, promptY);
+    ctx.font = "600 13px " + FONT; ctx.fillStyle = "#888";
+    ctx.fillText("Right-click to cancel", canvas.width / 2, promptY + 22);
+  }
+
+  // --- Deck ---
+  const deckR = getDeckRect();
+  if (displayDeckCount > 0) {
+    for (let i = Math.min(displayDeckCount - 1, 4); i >= 0; i--) {
+      drawCardBack(deckR.x - i * 2, deckR.y - i * 2);
+    }
+    ctx.fillStyle = "#fff"; ctx.font = "bold 12px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText(`${displayDeckCount}`, deckR.x + CARD_W / 2, deckR.y + CARD_H + 16);
+  }
+
+  // --- Modifier deck (during setup cinematic) ---
+  if (cinePlaying && displayModDeckCount > 0) {
+    const mdr = getModDeckRect();
+    for (let i = Math.min(displayModDeckCount - 1, 3); i >= 0; i--) {
+      drawModBack(mdr.x - i * 2, mdr.y - i * 2);
+    }
+    ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText(`${displayModDeckCount}`, mdr.x + MOD_W / 2, mdr.y + MOD_H + 14);
+  }
+
+  // --- Middle cards ---
+  // During cinematic, use the pre-cinematic state's middle so cards don't vanish
+  const middleSrc = cinePlaying ? state.middle : s.middle;
+  // Filter to only visible cards (not being tweened, not landed)
+  const visibleMiddle = middleSrc.filter(card => {
+    if (dragging && dragging.card.id === card.id) return false;
+    if (tweenIds.has(card.id)) return false;
+    if (landedCards.has(card.id)) return false;
+    return true;
+  });
+  for (let i = 0; i < visibleMiddle.length; i++) {
+    const card = visibleMiddle[i];
+    const r = getMiddleCardRect(i, visibleMiddle.length);
+    drawCard(r.x, r.y, card, cinePlaying || !isMyTurn() || isModPhase());
+  }
+
+  // --- Discard pile ---
+  const disc = cinePlaying ? [] : (s.discard || []);
+  for (let i = 0; i < disc.length; i++) {
+    const card = disc[i];
+    if (tweenIds.has(card.id)) continue;
+    const dr = getDiscardRect(i);
+    drawCard(dr.x, dr.y, card, true);
+  }
+  if (disc.length > 0) {
+    const dr = getDiscardRect(0);
+    ctx.fillStyle = "#888"; ctx.font = "11px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText("discard", dr.x + CARD_W / 2 + Math.min(disc.length, 10), dr.y + CARD_H + 14);
+  }
+
+  // --- Drop zone highlights ---
+  if (dragging) {
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      for (let sl = 0; sl < ROW_SLOTS; sl++) {
+        if (s.rows[dr][sl] !== null) continue;
+        const r = getSlotRect(vr, sl);
+        const hover = pointInRect(mouseX, mouseY, r);
+        ctx.fillStyle = hover ? "rgba(46,204,113,0.35)" : "rgba(255,255,255,0.06)";
+        roundRect(r.x, r.y, r.w, r.h, CARD_R); ctx.fill();
+      }
+    }
+    drawCard(dragging.x - dragging.offsetX, dragging.y - dragging.offsetY, dragging.card, false);
+  }
+
+  // --- Landed cards (finished tweens, still during cinematic) ---
+  for (const [, lc] of landedCards) {
+    if (lc.card && !lc.isMod) drawCard(lc.x, lc.y, lc.card, false);
+    else if (lc.card && lc.isMod) drawModCard(lc.x, lc.y, lc.card, false);
+    else if (lc.isBack) drawCardBack(lc.x, lc.y);
+    else if (lc.isModBack) drawModBack(lc.x, lc.y);
+  }
+
+  // --- Tweens (on top) ---
+  for (const tw of tweens) {
+    const s2 = 1 + 0.06 * Math.sin(tw.t * Math.PI);
+    ctx.globalAlpha = tw.alpha;
+    if (tw.card && !tw.isMod) {
+      const sw = CARD_W * s2, sh = CARD_H * s2;
+      drawCard(tw.x - (sw - CARD_W) / 2, tw.y - (sh - CARD_H) / 2, tw.card, false);
+    } else if (tw.card && tw.isMod) {
+      drawModCard(tw.x, tw.y, tw.card, false);
+    } else if (tw.isBack) {
+      drawCardBack(tw.x, tw.y);
+    } else if (tw.isModBack) {
+      drawModBack(tw.x, tw.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // --- Modifier hand (bottom) ---
+  if (!cinePlaying && s.modHand && s.modHand.length > 0) {
+    ctx.fillStyle = "rgba(255,255,255,0.3)"; ctx.font = "12px " + FONT + ""; ctx.textAlign = "center";
+    const lbl = isModPhase() && isMyTurn() ? "Click a modifier to play (right-click to inspect)" : "Your modifiers (right-click to inspect)";
+    ctx.fillText(lbl, canvas.width / 2, canvas.height - MOD_H - 28);
+    for (let i = 0; i < s.modHand.length; i++) {
+      const r = getModHandRect(i);
+      const hl = isModPhase() && isMyTurn();
+      drawModCard(r.x, r.y, s.modHand[i], !hl);
+      if (hl) { ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2; roundRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 6); ctx.stroke(); }
+    }
+  }
+
+  // Skip button
+  state._skipBtn = null;
+  if (!cinePlaying && isModPhase() && isMyTurn()) {
+    const bw = 100, bh = 32;
+    const bx = canvas.width / 2 + ((s.modHand || []).length * (MOD_W + 8)) / 2 + 20;
+    const by = canvas.height - MOD_H / 2 - bh / 2 - 20;
+    ctx.fillStyle = "#555"; roundRect(bx, by, bw, bh, 6); ctx.fill();
+    ctx.fillStyle = "#ddd"; ctx.font = "bold 14px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText("Skip", bx + bw / 2, by + bh / 2 + 5);
+    state._skipBtn = { x: bx, y: by, w: bw, h: bh };
+  }
+
+  // Opponent mod count
+  if (!cinePlaying && s.opponentModCount > 0) {
+    const omr = getOpponentModRect();
+    for (let i = Math.min(s.opponentModCount - 1, 2); i >= 0; i--) drawModBack(omr.x - i * 3, omr.y - i * 3);
+    ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText(`${s.opponentModCount} mod${s.opponentModCount > 1 ? "s" : ""}`, omr.x + MOD_W / 2, omr.y + MOD_H + 14);
+  }
+
+  // --- Floating texts ---
+  const aliveFloats = [];
+  for (const ft of floatingTexts) {
+    const elapsed = now - ft.startTime;
+    const t = elapsed / ft.duration;
+    if (t >= 1) continue;
+    const alpha = Math.min(1, (1 - t) * 2);
+    const yOff = -50 * easeOutCubic(t);
+    // Scale pop: starts at 1.5x, settles to 1x
+    const scale = ft.isBig ? 1 + 0.8 * Math.max(0, 1 - t * 3) : 1 + 0.4 * Math.max(0, 1 - t * 4);
+    const fontSize = ft.isBig ? 32 : 22;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(ft.x, ft.y + yOff);
+    ctx.scale(scale, scale);
+
+    // Shadow / outline for readability
+    ctx.font = "bold " + fontSize + "px " + FONT_TITLE;
+    ctx.textAlign = "center";
+    ctx.strokeStyle = "rgba(0,0,0,0.8)";
+    ctx.lineWidth = 4;
+    ctx.strokeText(ft.text, 0, 0);
+    ctx.fillStyle = ft.color;
+    ctx.fillText(ft.text, 0, 0);
+
+    ctx.restore();
+    aliveFloats.push(ft);
+  }
+  floatingTexts = aliveFloats;
+
+  // --- Scoring overlay (round summary) ---
+  // (round summary overlay removed — scores are always visible)
+
+  // --- Score displays (large, below your board + above opponent board) ---
+  {
+    scoreShake[0] *= 0.88;
+    scoreShake[1] *= 0.88;
+    if (scoreShake[0] < 0.3) scoreShake[0] = 0;
+    if (scoreShake[1] < 0.3) scoreShake[1] = 0;
+
+    const you = (cinePlaying && pendingState) ? pendingState.you : state.you;
+    const oppIdx = 1 - you;
+    const scoreGap = 48;
+
+    // Your score — below your board (visual row 2)
+    const yourY = getRowY(2) + CARD_H + scoreGap + 40;
+    const ysk = scoreShake[you];
+    const ysx = ysk > 0.5 ? (Math.random() - 0.5) * ysk * 2 : 0;
+    const ysy = ysk > 0.5 ? (Math.random() - 0.5) * ysk * 2 : 0;
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.font = "bold 64px " + FONT_TITLE;
+    ctx.fillStyle = "#2ecc71";
+    ctx.shadowColor = "#2ecc71"; ctx.shadowBlur = ysk > 1 ? 30 : 8;
+    ctx.fillText(`${displayScores[you]}`, canvas.width / 2 + ysx, yourY + ysy);
+    ctx.restore();
+
+    // Opponent score — above opponent board (visual row 0)
+    const oppY = getRowY(0) - scoreGap;
+    const osk = scoreShake[oppIdx];
+    const osx = osk > 0.5 ? (Math.random() - 0.5) * osk * 2 : 0;
+    const osy = osk > 0.5 ? (Math.random() - 0.5) * osk * 2 : 0;
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.font = "bold 64px " + FONT_TITLE;
+    ctx.fillStyle = "#e74c3c";
+    ctx.shadowColor = "#e74c3c"; ctx.shadowBlur = osk > 1 ? 30 : 8;
+    ctx.fillText(`${displayScores[oppIdx]}`, canvas.width / 2 + osx, oppY + osy);
+    ctx.restore();
+  }
+
+  // --- Hover info panel (slide from right) ---
+  if (hoverCard) hoverCardLast = hoverCard;
+  const hoverTarget = hoverCard ? 1 : 0;
+  const hoverSpeed = 0.15;
+  hoverSlide += (hoverTarget - hoverSlide) * hoverSpeed;
+  if (Math.abs(hoverSlide - hoverTarget) < 0.01) hoverSlide = hoverTarget;
+  if (hoverSlide > 0.01 && hoverCardLast) drawHoverPanel();
+
+  // --- Modifier reveal overlay ---
+  if (modRevealCard) {
+    ctx.fillStyle = "rgba(0,0,0,0.7)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const cx = canvas.width / 2, cy = canvas.height / 2;
+    const rw = 180, rh = 254;
+    const img = modImages[modRevealCard.sprite];
+    if (img && img.complete) clipDraw(cx - rw / 2, cy - rh / 2, rw, rh, 10, img);
+    // Name
+    const desc = MOD_DESC[modRevealCard.type];
+    if (desc) {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.font = "bold 32px " + FONT_TITLE;
+      ctx.fillStyle = "#f1c40f";
+      ctx.shadowColor = "#f1c40f"; ctx.shadowBlur = 20;
+      ctx.fillText(desc.name.toUpperCase(), cx, cy - rh / 2 - 20);
+      ctx.shadowBlur = 0;
+      ctx.font = "600 16px " + FONT;
+      ctx.fillStyle = "#ddd";
+      ctx.fillText(desc.desc.split("\n")[0], cx, cy + rh / 2 + 30);
+      ctx.restore();
+    }
+  }
+
+  // Particles on top of everything
+  drawParticles();
+
+  // Close screen shake transform
+  ctx.restore();
+
+  // Keep rendering if anything is animating
+  if (tweens.length > 0 || cinePlaying || scoringOverlay || floatingTexts.length > 0 || shakenCard || liftedCard || particles.length > 0 || screenShakeAmount > 0.5 || scoreShake[0] > 0.5 || scoreShake[1] > 0.5 || modRevealCard || modTargeting || (hoverSlide > 0.01 && hoverSlide < 0.99)) {
+    requestAnimationFrame(render);
+  }
+}
+
+function drawScoringOverlay() {
+  if (!scoringOverlay || !scoringOverlay.roundTotal) return;
+  const rt = scoringOverlay.roundTotal;
+
+  // Spawn particles once when overlay appears
+  if (!scoringOverlay._particled) {
+    scoringOverlay._particled = true;
+    addScreenShake(10);
+    spawnParticleBurst(canvas.width / 2, canvas.height / 2 - 60, 40, "#f1c40f", 5);
+  }
+
+  ctx.fillStyle = "rgba(0,0,0,0.75)";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+
+  // Pulsing glow behind title
+  const pulse = 0.6 + 0.4 * Math.sin(performance.now() * 0.004);
+  ctx.save();
+  ctx.shadowColor = "#f1c40f";
+  ctx.shadowBlur = 30 * pulse;
+  ctx.textAlign = "center";
+  ctx.font = "bold 40px " + FONT_TITLE;
+  ctx.fillStyle = "#f1c40f";
+  ctx.fillText(`ROUND ${rt.round}`, cx, cy - 70);
+  ctx.restore();
+
+  // Scores in big chunky style
+  ctx.font = "bold 28px " + FONT_TITLE;
+  ctx.textAlign = "center";
+
+  // Your score
+  ctx.save();
+  ctx.shadowColor = "#2ecc71"; ctx.shadowBlur = 15;
+  ctx.fillStyle = "#2ecc71";
+  ctx.fillText(`YOU  +${rt.you}`, cx, cy - 15);
+  ctx.restore();
+  ctx.font = "600 18px " + FONT;
+  ctx.fillStyle = "#aaa";
+  ctx.fillText(`Total: ${rt.cumYou}`, cx, cy + 12);
+
+  // Opponent score
+  ctx.font = "bold 28px " + FONT_TITLE;
+  ctx.save();
+  ctx.shadowColor = "#e74c3c"; ctx.shadowBlur = 15;
+  ctx.fillStyle = "#e74c3c";
+  ctx.fillText(`OPP  +${rt.opp}`, cx, cy + 50);
+  ctx.restore();
+  ctx.font = "600 18px " + FONT;
+  ctx.fillStyle = "#aaa";
+  ctx.fillText(`Total: ${rt.cumOpp}`, cx, cy + 77);
+
+  // Lead indicator
+  ctx.font = "bold 22px " + FONT_TITLE;
+  if (rt.cumYou > rt.cumOpp) { ctx.fillStyle = "#2ecc71"; ctx.fillText("YOU LEAD", cx, cy + 115); }
+  else if (rt.cumOpp > rt.cumYou) { ctx.fillStyle = "#e74c3c"; ctx.fillText("OPPONENT LEADS", cx, cy + 115); }
+  else { ctx.fillStyle = "#f1c40f"; ctx.fillText("TIED", cx, cy + 115); }
+}
+
+function drawHoverPanel() {
+  const panelW = 280, panelH = 360, margin = 16;
+  const slideOffset = (1 - hoverSlide) * (panelW + margin);
+  const px = canvas.width - panelW - margin + slideOffset;
+  const py = canvas.height / 2 - panelH / 2;
+
+  // Panel background
+  ctx.save();
+  ctx.globalAlpha = hoverSlide * 0.95;
+  ctx.fillStyle = "rgba(20,20,30,0.92)";
+  ctx.beginPath();
+  ctx.roundRect(px, py, panelW, panelH, 12);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.1)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const c = hoverCardLast.card, isMod = hoverCardLast.isMod;
+  const cardW = isMod ? 100 : 120, cardH = isMod ? 141 : 170;
+  const cardX = px + panelW / 2 - cardW / 2, cardY = py + 16;
+  if (isMod) { const img = modImages[c.sprite]; if (img && img.complete) clipDraw(cardX, cardY, cardW, cardH, 6, img); }
+  else { const img = cardImages[c.sprite]; if (img && img.complete) clipDraw(cardX, cardY, cardW, cardH, 6, img); }
+
+  const tx = px + 16, ty = cardY + cardH + 16;
+  const desc = isMod ? MOD_DESC[c.type] : CARD_DESC[c.type];
+  if (desc) {
+    ctx.fillStyle = "#fff"; ctx.font = "bold 18px " + FONT; ctx.textAlign = "left";
+    ctx.fillText(desc.name, tx, ty + 16);
+    let infoY = ty + 16;
+    if (!isMod && c.color >= 0) {
+      infoY += 20;
+      ctx.font = "13px " + FONT; ctx.fillStyle = "#aaa";
+      ctx.fillText(({ 0: "Renaissance", 1: "Modern", 2: "Exotic" })[c.color] || "", tx, infoY);
+    }
+    if (!isMod) {
+      infoY += 22;
+      ctx.font = "bold 14px " + FONT;
+      ctx.fillStyle = c.value >= 0 ? "#2ecc71" : "#e74c3c";
+      ctx.fillText(`Base: ${c.value >= 0 ? "+" : ""}${c.value}`, tx, infoY);
+    }
+    infoY += 22;
+    ctx.font = "13px " + FONT; ctx.fillStyle = "#ccc"; ctx.textAlign = "left";
+    wrapText(desc.desc, tx, infoY, panelW - 32, 18);
+  }
+  ctx.restore();
+}
+
+// ============================================================
+// INPUT
+// ============================================================
+function pointInRect(px, py, r) { return r && px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+
+function findCardAt(mx, my) {
+  for (const vr of [0, 2]) {
+    const dr = dataRow(vr);
+    for (let sl = 0; sl < ROW_SLOTS; sl++) {
+      const card = state.rows[dr][sl];
+      if (card && pointInRect(mx, my, getSlotRect(vr, sl))) return { card, isMod: false };
+    }
+  }
+  for (let i = state.middle.length - 1; i >= 0; i--)
+    if (pointInRect(mx, my, getMiddleCardRect(i))) return { card: state.middle[i], isMod: false };
+  for (let i = 0; i < (state.modHand || []).length; i++)
+    if (pointInRect(mx, my, getModHandRect(i))) return { card: state.modHand[i], isMod: true };
+  for (let i = (state.discard || []).length - 1; i >= 0; i--)
+    if (pointInRect(mx, my, getDiscardRect(i))) return { card: state.discard[i], isMod: false };
+  return null;
+}
+
+canvas.addEventListener("mousedown", (e) => {
+  if (cinePlaying) return;
+  const mx = e.clientX, my = e.clientY;
+
+  // Cancel targeting on right-click
+  if (modTargeting && e.button === 2) { cancelModTargeting(); return; }
+
+  // Targeting mode — click on board cards
+  if (modTargeting && e.button === 0) {
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      for (let sl = 0; sl < 8; sl++) {
+        if (!state.rows[dr][sl]) continue;
+        if (pointInRect(mx, my, getSlotRect(vr, sl))) {
+          if (handleModTargetClick(vr, sl)) return;
+        }
+      }
+    }
+    // Clicked nothing valid — cancel
+    cancelModTargeting();
+    return;
+  }
+
+  if (state._skipBtn && pointInRect(mx, my, state._skipBtn)) { ws.send(JSON.stringify({ type: "skip_modifier" })); return; }
+
+  // Click modifier card to start targeting
+  if (isModPhase() && isMyTurn() && e.button === 0) {
+    for (let i = 0; i < (state.modHand || []).length; i++) {
+      if (pointInRect(mx, my, getModHandRect(i))) {
+        startModTargeting(state.modHand[i]);
+        return;
+      }
+    }
+  }
+
+  if (isPickingPhase() && isMyTurn() && e.button === 0) {
+    for (let i = state.middle.length - 1; i >= 0; i--) {
+      const r = getMiddleCardRect(i);
+      if (pointInRect(mx, my, r)) {
+        dragging = { card: state.middle[i], offsetX: mx - r.x, offsetY: my - r.y, x: mx, y: my };
+        canvas.style.cursor = "grabbing"; return;
+      }
+    }
+  }
+});
+
+canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); });
+
+canvas.addEventListener("mousemove", (e) => {
+  mouseX = e.clientX; mouseY = e.clientY;
+  if (dragging) { dragging.x = mouseX; dragging.y = mouseY; render(); return; }
+  if (cinePlaying) { canvas.style.cursor = "default"; return; }
+  if (state._skipBtn && pointInRect(mouseX, mouseY, state._skipBtn)) { canvas.style.cursor = "pointer"; return; }
+  if (isModPhase() && isMyTurn()) for (let i = 0; i < (state.modHand || []).length; i++)
+    if (pointInRect(mouseX, mouseY, getModHandRect(i))) { canvas.style.cursor = "pointer"; return; }
+  if (isPickingPhase() && isMyTurn()) for (let i = 0; i < state.middle.length; i++)
+    if (pointInRect(mouseX, mouseY, getMiddleCardRect(i))) { canvas.style.cursor = "grab"; return; }
+  const found = findCardAt(mouseX, mouseY);
+  const changed = (found && !hoverCard) || (!found && hoverCard) || (found && hoverCard && found.card.id !== hoverCard.card.id);
+  hoverCard = found;
+  if (changed) requestAnimationFrame(render);
+  canvas.style.cursor = found ? "help" : "default";
+});
+
+canvas.addEventListener("mouseup", (e) => {
+  if (!dragging) return;
+  for (const vr of [0, 2]) {
+    const dr = dataRow(vr);
+    for (let sl = 0; sl < ROW_SLOTS; sl++) {
+      if (state.rows[dr][sl] !== null) continue;
+      if (pointInRect(e.clientX, e.clientY, getSlotRect(vr, sl))) {
+        // Send data row to server
+        ws.send(JSON.stringify({ type: "place", cardId: dragging.card.id, row: dr, slot: sl }));
+        dragging = null; canvas.style.cursor = "default"; render(); return;
+      }
+    }
+  }
+  dragging = null; canvas.style.cursor = "default"; render();
+});
+
+// ============================================================
+// INIT
+// ============================================================
+resize();
