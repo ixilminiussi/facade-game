@@ -357,7 +357,7 @@ const server = http.createServer((req, res) => {
 
   // Room code in URL → serve the game page
   if (ROOM_RE.test(pathname)) {
-    return fs.readFile(path.join(publicDir, "index.html"), (err, data) => {
+    return fs.readFile(path.join(publicDir, "game.html"), (err, data) => {
       if (err) { res.writeHead(500); res.end("Error"); return; }
       res.writeHead(200, { "Content-Type": "text/html" });
       res.end(data);
@@ -365,7 +365,7 @@ const server = http.createServer((req, res) => {
   }
 
   // Root → lobby
-  let filePath = pathname === "/" ? "/lobby.html" : pathname;
+  let filePath = pathname === "/" ? "/index.html" : pathname;
   const full = path.join(publicDir, filePath);
   const ext = path.extname(full);
   fs.readFile(full, (err, data) => {

@@ -10,6 +10,29 @@ const FONT = "'Chakra Petch', sans-serif";
 const FONT_TITLE = "'Russo One', sans-serif";
 
 // ============================================================
+// MOBILE / SCALING
+// ============================================================
+let isMobile = window.innerWidth < 900 || ('ontouchstart' in window);
+let scale = 1;
+let cW = CARD_W, cH = CARD_H, cR = CARD_R, sPad = SLOT_PAD, mW = MOD_W, mH = MOD_H;
+
+function recalcScale() {
+  isMobile = window.innerWidth < 900 || ('ontouchstart' in window);
+  scale = Math.min(1, (canvas.width - 40) / (8 * (CARD_W + SLOT_PAD) - SLOT_PAD));
+  cW = CARD_W * scale;
+  cH = CARD_H * scale;
+  cR = CARD_R * scale;
+  sPad = SLOT_PAD * scale;
+  mW = MOD_W * scale;
+  mH = MOD_H * scale;
+}
+
+// Touch state
+let touchStartX = 0, touchStartY = 0;
+let touchMoved = false;
+let inspectedCard = null; // card info shown front-and-center on tap (mobile)
+
+// ============================================================
 // JUICE — screen shake, particles, glow
 // ============================================================
 let screenShakeAmount = 0;
@@ -232,7 +255,7 @@ function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
 // --- Floating text spawner ---
 function spawnFloat(vRow, slot, text, color, isBig) {
   const r = getSlotRect(vRow, slot);
-  const cx = r.x + CARD_W / 2;
+  const cx = r.x + cW / 2;
   const cy = r.y - 10;
   floatingTexts.push({
     x: cx, y: cy,
@@ -402,7 +425,8 @@ let stateQueue = []; // queued states that arrived during a cinematic
 
 function connectWS() {
   const roomCode = location.pathname.slice(1) || "default";
-  ws = new WebSocket(`ws://${location.host}/ws?room=${roomCode}`);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws?room=${roomCode}`);
 
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
@@ -878,12 +902,13 @@ function buildCinematic(events, finalState) {
 function resize() {
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
+  recalcScale();
   render();
 }
 window.addEventListener("resize", resize);
 
 function boardLeft() {
-  return (canvas.width - ROW_SLOTS * (CARD_W + SLOT_PAD) + SLOT_PAD) / 2;
+  return (canvas.width - ROW_SLOTS * (cW + sPad) + sPad) / 2;
 }
 // Visual row: 0=top (opponent), 1=middle, 2=bottom (you)
 // Data row: 0=P2 board, 2=P1 board
@@ -902,46 +927,48 @@ function dataRow(visualR) {
   return visualR;
 }
 function getRowY(ri) {
-  const gap = 80; // wide gap between center and player boards
-  const totalH = 3 * CARD_H + 2 * gap;
+  const gap = isMobile ? 40 * scale : 80;
+  const totalH = 3 * cH + 2 * gap;
   const top = (canvas.height - totalH) / 2;
   if (ri === 0) return top;
-  if (ri === 1) return top + CARD_H + gap;
-  return top + 2 * (CARD_H + gap);
+  if (ri === 1) return top + cH + gap;
+  return top + 2 * (cH + gap);
 }
 function getSlotRect(row, slot) {
   // row here is VISUAL row
-  return { x: boardLeft() + slot * (CARD_W + SLOT_PAD), y: getRowY(row), w: CARD_W, h: CARD_H };
+  return { x: boardLeft() + slot * (cW + sPad), y: getRowY(row), w: cW, h: cH };
 }
 function getDeckRect() {
-  return { x: boardLeft() - CARD_W - 40, y: getRowY(1), w: CARD_W, h: CARD_H };
+  return { x: boardLeft() - cW - 40 * scale, y: getRowY(1), w: cW, h: cH };
 }
 function getModDeckRect() {
   const dr = getDeckRect();
-  return { x: dr.x, y: dr.y - MOD_H - 20, w: MOD_W, h: MOD_H };
+  return { x: dr.x, y: dr.y - mH - 20 * scale, w: mW, h: mH };
 }
 function getMiddleCardRect(i, total) {
-  // Center dynamically based on how many cards are currently in the middle
   const n = total !== undefined ? total : (cinePlaying ? (state.middle || []).length : (state.middle || []).length);
   const count = Math.max(n, 1);
-  const boardW = ROW_SLOTS * (CARD_W + SLOT_PAD) - SLOT_PAD;
-  const middleW = count * (CARD_W + SLOT_PAD) - SLOT_PAD;
+  const boardW = ROW_SLOTS * (cW + sPad) - sPad;
+  const middleW = count * (cW + sPad) - sPad;
   const offsetX = (boardW - middleW) / 2;
-  return { x: boardLeft() + offsetX + i * (CARD_W + SLOT_PAD), y: getRowY(1), w: CARD_W, h: CARD_H };
+  return { x: boardLeft() + offsetX + i * (cW + sPad), y: getRowY(1), w: cW, h: cH };
 }
 function getDiscardRect(stackIdx) {
-  const rightEdge = boardLeft() + ROW_SLOTS * (CARD_W + SLOT_PAD) + 20;
-  const offset = Math.min(stackIdx || 0, 10) * 2;
-  return { x: rightEdge + offset, y: getRowY(1), w: CARD_W, h: CARD_H };
+  const rightEdge = boardLeft() + ROW_SLOTS * (cW + sPad) + 20 * scale;
+  const offset = Math.min(stackIdx || 0, 10) * 2 * scale;
+  return { x: rightEdge + offset, y: getRowY(1), w: cW, h: cH };
 }
 function getModHandRect(i, total) {
   const n = total || (state.modHand || []).length;
-  const totalW = n * (MOD_W + 8) - 8;
+  const mwUsed = isMobile ? mW * 0.7 : mW;
+  const mhUsed = isMobile ? mH * 0.7 : mH;
+  const gap = 8 * scale;
+  const totalW = n * (mwUsed + gap) - gap;
   const startX = (canvas.width - totalW) / 2;
-  return { x: startX + i * (MOD_W + 8), y: canvas.height - MOD_H - 20, w: MOD_W, h: MOD_H };
+  return { x: startX + i * (mwUsed + gap), y: canvas.height - mhUsed - 10 * scale, w: mwUsed, h: mhUsed };
 }
 function getOpponentModRect() {
-  return { x: canvas.width - MOD_W - 30, y: 50, w: MOD_W, h: MOD_H };
+  return { x: canvas.width - mW - 30 * scale, y: 50 * scale, w: mW, h: mH };
 }
 
 // ============================================================
@@ -963,31 +990,35 @@ function clipDraw(x, y, w, h, r, img) {
   ctx.save(); roundRect(x, y, w, h, r); ctx.clip();
   ctx.drawImage(img, x, y, w, h); ctx.restore();
 }
-function drawCard(x, y, card, dimmed) {
+function drawCard(x, y, card, dimmed, w, h) {
+  const dw = w || cW, dh = h || cH, dr = cR;
   const img = cardImages[card.sprite] || modImages[card.sprite];
   ctx.globalAlpha = dimmed ? 0.4 : 1;
-  if (img && img.complete) clipDraw(x, y, CARD_W, CARD_H, CARD_R, img);
-  else { ctx.fillStyle = "#555"; roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.fill(); }
+  if (img && img.complete) clipDraw(x, y, dw, dh, dr, img);
+  else { ctx.fillStyle = "#555"; roundRect(x, y, dw, dh, dr); ctx.fill(); }
   ctx.globalAlpha = 1;
 }
-function drawModCard(x, y, mod, dimmed) {
+function drawModCard(x, y, mod, dimmed, w, h) {
+  const dw = w || mW, dh = h || mH;
   const img = modImages[mod.sprite];
   ctx.globalAlpha = dimmed ? 0.5 : 1;
-  if (img && img.complete) clipDraw(x, y, MOD_W, MOD_H, 5, img);
-  else { ctx.fillStyle = "#444"; roundRect(x, y, MOD_W, MOD_H, 5); ctx.fill(); }
+  if (img && img.complete) clipDraw(x, y, dw, dh, 5 * scale, img);
+  else { ctx.fillStyle = "#444"; roundRect(x, y, dw, dh, 5 * scale); ctx.fill(); }
   ctx.globalAlpha = 1;
 }
-function drawCardBack(x, y) {
-  if (cardBackImg.complete) clipDraw(x, y, CARD_W, CARD_H, CARD_R, cardBackImg);
-  else { ctx.fillStyle = "#2c2c54"; roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.fill(); }
+function drawCardBack(x, y, w, h) {
+  const dw = w || cW, dh = h || cH;
+  if (cardBackImg.complete) clipDraw(x, y, dw, dh, cR, cardBackImg);
+  else { ctx.fillStyle = "#2c2c54"; roundRect(x, y, dw, dh, cR); ctx.fill(); }
 }
-function drawModBack(x, y) {
-  if (modBackImg.complete) clipDraw(x, y, MOD_W, MOD_H, 5, modBackImg);
-  else { ctx.fillStyle = "#333"; roundRect(x, y, MOD_W, MOD_H, 5); ctx.fill(); }
+function drawModBack(x, y, w, h) {
+  const dw = w || mW, dh = h || mH;
+  if (modBackImg.complete) clipDraw(x, y, dw, dh, 5 * scale, modBackImg);
+  else { ctx.fillStyle = "#333"; roundRect(x, y, dw, dh, 5 * scale); ctx.fill(); }
 }
 function drawSlot(x, y) {
   ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.lineWidth = 2;
-  ctx.setLineDash([6, 4]); roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.stroke();
+  ctx.setLineDash([6, 4]); roundRect(x, y, cW, cH, cR); ctx.stroke();
   ctx.setLineDash([]);
 }
 
@@ -996,18 +1027,20 @@ function drawChipBadge(cx, cy, value, labelOverride) {
   const chipColor = value >= 0 ? "#2ecc71" : "#e74c3c";
   const chipDark = value >= 0 ? "#1a9c58" : "#b62d3a";
   ctx.save();
-  ctx.font = "bold 24px " + FONT_TITLE;
-  const tw = ctx.measureText(label).width + 28;
+  const fs = Math.max(12, Math.round(24 * scale));
+  ctx.font = "bold " + fs + "px " + FONT_TITLE;
+  const tw = ctx.measureText(label).width + 28 * scale;
+  const bh = 34 * scale, boff = 16 * scale;
   ctx.fillStyle = "rgba(0,0,0,0.5)";
-  roundRect(cx - tw / 2 + 2, cy - 16 + 2, tw, 34, 8); ctx.fill();
+  roundRect(cx - tw / 2 + 2, cy - boff + 2, tw, bh, 8 * scale); ctx.fill();
   ctx.fillStyle = chipDark;
-  roundRect(cx - tw / 2, cy - 16, tw, 34, 8); ctx.fill();
+  roundRect(cx - tw / 2, cy - boff, tw, bh, 8 * scale); ctx.fill();
   ctx.fillStyle = chipColor;
-  roundRect(cx - tw / 2 + 2, cy - 16, tw - 2, 32, 7); ctx.fill();
+  roundRect(cx - tw / 2 + 2, cy - boff, tw - 2, bh - 2 * scale, 7 * scale); ctx.fill();
   ctx.fillStyle = "#fff";
   ctx.textAlign = "center";
   ctx.shadowColor = chipDark; ctx.shadowBlur = 4;
-  ctx.fillText(label, cx, cy + 10);
+  ctx.fillText(label, cx, cy + 10 * scale);
   ctx.restore();
 }
 
@@ -1054,8 +1087,9 @@ function render(now) {
   const s = cinePlaying ? (pendingState || state) : state;
 
   // --- Status bar ---
-  ctx.textAlign = "center"; ctx.font = "bold 18px " + FONT + "";
-  const sy = 30;
+  const statusFs = Math.max(12, Math.round(18 * scale));
+  ctx.textAlign = "center"; ctx.font = "bold " + statusFs + "px " + FONT + "";
+  const sy = 30 * scale;
   if (cinePlaying) {
     ctx.fillStyle = "#aaa"; ctx.fillText("Setting up...", canvas.width / 2, sy);
   } else if (s.phase === "waiting") {
@@ -1063,18 +1097,19 @@ function render(now) {
   } else if (s.phase === "done") {
     ctx.fillStyle = "#f1c40f"; ctx.fillText("Game over!", canvas.width / 2, sy);
   } else if (s.phase === "modifiers") {
-    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4 — Modifier phase`, canvas.width / 2 - 100, sy);
-    ctx.font = "bold 18px " + FONT + "";
-    if (isMyTurn()) { ctx.fillStyle = "#d4a017"; ctx.fillText("Play or skip a modifier", canvas.width / 2 + 140, sy); }
-    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent choosing modifier...", canvas.width / 2 + 140, sy); }
+    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4 — Modifier phase`, canvas.width / 2 - 100 * scale, sy);
+    ctx.font = "bold " + statusFs + "px " + FONT + "";
+    if (isMyTurn()) { ctx.fillStyle = "#d4a017"; ctx.fillText("Play or skip a modifier", canvas.width / 2 + 140 * scale, sy); }
+    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent choosing modifier...", canvas.width / 2 + 140 * scale, sy); }
   } else if (s.phase === "picking") {
-    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4`, canvas.width / 2 - 150, sy);
+    ctx.fillStyle = "#ccc"; ctx.fillText(`Round ${s.round}/4`, canvas.width / 2 - 150 * scale, sy);
     const pl = 4 - s.turnInRound;
-    ctx.font = "14px " + FONT + ""; ctx.fillStyle = "#999";
-    ctx.fillText(`${pl} pick${pl !== 1 ? "s" : ""} left`, canvas.width / 2 - 150, sy + 20);
-    ctx.font = "bold 18px " + FONT + "";
-    if (isMyTurn()) { ctx.fillStyle = "#2ecc71"; ctx.fillText("Your turn — pick a card", canvas.width / 2 + 50, sy); }
-    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent's turn...", canvas.width / 2 + 50, sy); }
+    const smallFs = Math.max(12, Math.round(14 * scale));
+    ctx.font = smallFs + "px " + FONT + ""; ctx.fillStyle = "#999";
+    ctx.fillText(`${pl} pick${pl !== 1 ? "s" : ""} left`, canvas.width / 2 - 150 * scale, sy + 20 * scale);
+    ctx.font = "bold " + statusFs + "px " + FONT + "";
+    if (isMyTurn()) { ctx.fillStyle = "#2ecc71"; ctx.fillText("Your turn — pick a card", canvas.width / 2 + 50 * scale, sy); }
+    else { ctx.fillStyle = "#e74c3c"; ctx.fillText("Opponent's turn...", canvas.width / 2 + 50 * scale, sy); }
   }
 
   // Collect tween card IDs to avoid double-drawing
@@ -1095,13 +1130,13 @@ function render(now) {
       // Lifted card — raise up with glow
       const isLifted = liftedCard && liftedCard.row === vr && liftedCard.slot === sl;
       if (isLifted) {
-        dy = liftedCard.offsetY;
+        dy = liftedCard.offsetY * scale;
         // Draw glow behind card
         ctx.save();
         ctx.shadowColor = "#f1c40f";
         ctx.shadowBlur = 25;
         ctx.fillStyle = "rgba(241, 196, 15, 0.15)";
-        roundRect(r.x - 4, r.y + dy - 4, CARD_W + 8, CARD_H + 8, CARD_R + 3);
+        roundRect(r.x - 4, r.y + dy - 4, cW + 8, cH + 8, cR + 3);
         ctx.fill();
         ctx.restore();
       }
@@ -1118,7 +1153,7 @@ function render(now) {
 
       // Running total badge on lifted card (Balatro-style chip)
       if (runningTotal && runningTotal.row === vr && runningTotal.slot === sl) {
-        drawChipBadge(r.x + CARD_W / 2, r.y + dy - 24, runningTotal.value);
+        drawChipBadge(r.x + cW / 2, r.y + dy - 24 * scale, runningTotal.value);
       }
     }
   }
@@ -1133,15 +1168,15 @@ function render(now) {
       ctx.strokeStyle = `rgba(241, 196, 15, ${pulse})`;
       ctx.lineWidth = 3;
       ctx.shadowColor = "#f1c40f"; ctx.shadowBlur = 15;
-      roundRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, CARD_R + 2);
+      roundRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, cR + 2);
       ctx.stroke();
       ctx.restore();
     }
     // Dim non-target areas
     // Show targeting prompt
     ctx.fillStyle = "rgba(0,0,0,0.3)";
-    const promptY = getRowY(1) + CARD_H + 20;
-    ctx.font = "bold 18px " + FONT;
+    const promptY = getRowY(1) + cH + 20 * scale;
+    ctx.font = "bold " + statusFs + "px " + FONT;
     ctx.textAlign = "center"; ctx.fillStyle = "#f1c40f";
     const prompts = {
       select_card: "Select a card",
@@ -1150,8 +1185,8 @@ function render(now) {
       select_slot: "Select a column to trade",
     };
     ctx.fillText(prompts[modTargeting.step] || "Select target", canvas.width / 2, promptY);
-    ctx.font = "600 13px " + FONT; ctx.fillStyle = "#888";
-    ctx.fillText("Right-click to cancel", canvas.width / 2, promptY + 22);
+    ctx.font = "600 " + Math.max(12, Math.round(13 * scale)) + "px " + FONT; ctx.fillStyle = "#888";
+    ctx.fillText(isMobile ? "Tap elsewhere to cancel" : "Right-click to cancel", canvas.width / 2, promptY + 22 * scale);
   }
 
   // --- Deck ---
@@ -1160,8 +1195,8 @@ function render(now) {
     for (let i = Math.min(displayDeckCount - 1, 4); i >= 0; i--) {
       drawCardBack(deckR.x - i * 2, deckR.y - i * 2);
     }
-    ctx.fillStyle = "#fff"; ctx.font = "bold 12px " + FONT + ""; ctx.textAlign = "center";
-    ctx.fillText(`${displayDeckCount}`, deckR.x + CARD_W / 2, deckR.y + CARD_H + 16);
+    ctx.fillStyle = "#fff"; ctx.font = "bold " + Math.max(12, Math.round(12 * scale)) + "px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText(`${displayDeckCount}`, deckR.x + cW / 2, deckR.y + cH + 16 * scale);
   }
 
   // --- Modifier deck (during setup cinematic) ---
@@ -1170,8 +1205,8 @@ function render(now) {
     for (let i = Math.min(displayModDeckCount - 1, 3); i >= 0; i--) {
       drawModBack(mdr.x - i * 2, mdr.y - i * 2);
     }
-    ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
-    ctx.fillText(`${displayModDeckCount}`, mdr.x + MOD_W / 2, mdr.y + MOD_H + 14);
+    ctx.fillStyle = "#aaa"; ctx.font = "bold " + Math.max(12, Math.round(11 * scale)) + "px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText(`${displayModDeckCount}`, mdr.x + mW / 2, mdr.y + mH + 14 * scale);
   }
 
   // --- Middle cards ---
@@ -1192,7 +1227,7 @@ function render(now) {
     // Highlight selected card
     if (isSelected) {
       ctx.strokeStyle = "#2ecc71"; ctx.lineWidth = 3;
-      roundRect(r.x - 2, r.y - 2, CARD_W + 4, CARD_H + 4, CARD_R + 2); ctx.stroke();
+      roundRect(r.x - 2, r.y - 2, cW + 4, cH + 4, cR + 2); ctx.stroke();
     }
   }
 
@@ -1206,16 +1241,16 @@ function render(now) {
   }
   if (disc.length > 0) {
     const dr = getDiscardRect(0);
-    ctx.fillStyle = "#888"; ctx.font = "11px " + FONT + ""; ctx.textAlign = "center";
-    ctx.fillText("discard", dr.x + CARD_W / 2 + Math.min(disc.length, 10), dr.y + CARD_H + 14);
+    ctx.fillStyle = "#888"; ctx.font = Math.max(12, Math.round(11 * scale)) + "px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText("discard", dr.x + cW / 2 + Math.min(disc.length, 10) * scale, dr.y + cH + 14 * scale);
   }
 
   // --- Arrow targeting for card placement ---
   if (selectedCard) {
     const selIdx = visibleMiddle.findIndex(c => c.id === selectedCard.card.id);
     const fromRect = selIdx >= 0 ? getMiddleCardRect(selIdx, visibleMiddle.length) : getMiddleCardRect(selectedCard.index);
-    const fromX = fromRect.x + CARD_W / 2;
-    const fromY = fromRect.y + CARD_H / 2;
+    const fromX = fromRect.x + cW / 2;
+    const fromY = fromRect.y + cH / 2;
 
     // Highlight valid drop slots
     let hoverSlot = null;
@@ -1227,7 +1262,7 @@ function render(now) {
         const hover = pointInRect(mouseX, mouseY, r);
         if (hover) hoverSlot = r;
         ctx.fillStyle = hover ? "rgba(46,204,113,0.35)" : "rgba(255,255,255,0.06)";
-        roundRect(r.x, r.y, r.w, r.h, CARD_R); ctx.fill();
+        roundRect(r.x, r.y, r.w, r.h, cR); ctx.fill();
       }
     }
 
@@ -1276,8 +1311,8 @@ function render(now) {
     const s2 = 1 + 0.06 * Math.sin(tw.t * Math.PI);
     ctx.globalAlpha = tw.alpha;
     if (tw.card && !tw.isMod) {
-      const sw = CARD_W * s2, sh = CARD_H * s2;
-      drawCard(tw.x - (sw - CARD_W) / 2, tw.y - (sh - CARD_H) / 2, tw.card, false);
+      const sw = cW * s2, sh = cH * s2;
+      drawCard(tw.x - (sw - cW) / 2, tw.y - (sh - cH) / 2, tw.card, false, sw, sh);
     } else if (tw.card && tw.isMod) {
       drawModCard(tw.x, tw.y, tw.card, false);
     } else if (tw.isBack) {
@@ -1289,28 +1324,40 @@ function render(now) {
   }
 
   // --- Modifier hand (bottom) — visible even during cinematics ---
+  // On mobile during mod phase & player turn: show centered overlay instead
   {
     const modSrc = cinePlaying ? (pendingState || state) : s;
     const mh = modSrc.modHand || [];
-    if (mh.length > 0) {
+    const showModOverlay = isMobile && !cinePlaying && isModPhase() && isMyTurn() && mh.length > 0 && !modTargeting;
+    if (mh.length > 0 && !showModOverlay) {
       for (let i = 0; i < mh.length; i++) {
         const r = getModHandRect(i, mh.length);
         const hl = !cinePlaying && isModPhase() && isMyTurn();
-        drawModCard(r.x, r.y, mh[i], cinePlaying || !hl);
+        drawModCard(r.x, r.y, mh[i], cinePlaying || !hl, r.w, r.h);
         if (hl) { ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2; roundRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 6); ctx.stroke(); }
       }
     }
+    // Store for touch handling
+    state._modOverlayActive = showModOverlay;
   }
 
   // Skip button
   state._skipBtn = null;
   if (!cinePlaying && isModPhase() && isMyTurn()) {
-    const bw = 100, bh = 32;
-    const bx = canvas.width / 2 + ((s.modHand || []).length * (MOD_W + 8)) / 2 + 20;
-    const by = canvas.height - MOD_H / 2 - bh / 2 - 20;
-    ctx.fillStyle = "#555"; roundRect(bx, by, bw, bh, 6); ctx.fill();
-    ctx.fillStyle = "#ddd"; ctx.font = "bold 14px " + FONT + ""; ctx.textAlign = "center";
-    ctx.fillText("Skip", bx + bw / 2, by + bh / 2 + 5);
+    const bw = 100 * scale, bh = 32 * scale;
+    let bx, by;
+    if (state._modOverlayActive) {
+      // Positioned below the centered mod overlay
+      bx = canvas.width / 2 - bw / 2;
+      by = canvas.height / 2 + mH * 0.75 + 20 * scale;
+    } else {
+      const mwUsed = isMobile ? mW * 0.7 : mW;
+      bx = canvas.width / 2 + ((s.modHand || []).length * (mwUsed + 8 * scale)) / 2 + 20 * scale;
+      by = canvas.height - mH / 2 - bh / 2 - 20 * scale;
+    }
+    ctx.fillStyle = "#555"; roundRect(bx, by, bw, bh, 6 * scale); ctx.fill();
+    ctx.fillStyle = "#ddd"; ctx.font = "bold " + Math.max(12, Math.round(14 * scale)) + "px " + FONT + ""; ctx.textAlign = "center";
+    ctx.fillText("Skip", bx + bw / 2, by + bh / 2 + 5 * scale);
     state._skipBtn = { x: bx, y: by, w: bw, h: bh };
   }
 
@@ -1321,8 +1368,8 @@ function render(now) {
     if (omc > 0) {
       const omr = getOpponentModRect();
       for (let i = Math.min(omc - 1, 2); i >= 0; i--) drawModBack(omr.x - i * 3, omr.y - i * 3);
-      ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
-      ctx.fillText(`${omc} mod${omc > 1 ? "s" : ""}`, omr.x + MOD_W / 2, omr.y + MOD_H + 14);
+      ctx.fillStyle = "#aaa"; ctx.font = "bold " + Math.max(12, Math.round(11 * scale)) + "px " + FONT + ""; ctx.textAlign = "center";
+      ctx.fillText(`${omc} mod${omc > 1 ? "s" : ""}`, omr.x + mW / 2, omr.y + mH + 14 * scale);
     }
   }
 
@@ -1336,7 +1383,7 @@ function render(now) {
     const yOff = -50 * easeOutCubic(t);
     // Scale pop: starts at 1.5x, settles to 1x
     const scale = ft.isBig ? 1 + 0.8 * Math.max(0, 1 - t * 3) : 1 + 0.4 * Math.max(0, 1 - t * 4);
-    const fontSize = ft.isBig ? 32 : 22;
+    const fontSize = Math.max(14, Math.round((ft.isBig ? 32 : 22) * scale));
 
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -1369,16 +1416,17 @@ function render(now) {
 
     const you = (cinePlaying && pendingState) ? pendingState.you : state.you;
     const oppIdx = 1 - you;
-    const scoreGap = 48;
+    const scoreGap = 48 * scale;
 
     // Your score — below your board (visual row 2)
-    const yourY = getRowY(2) + CARD_H + scoreGap + 40;
+    const yourY = getRowY(2) + cH + scoreGap + 40 * scale;
     const ysk = scoreShake[you];
     const ysx = ysk > 0.5 ? (Math.random() - 0.5) * ysk * 2 : 0;
     const ysy = ysk > 0.5 ? (Math.random() - 0.5) * ysk * 2 : 0;
     ctx.save();
     ctx.textAlign = "center";
-    ctx.font = "bold 64px " + FONT_TITLE;
+    const scoreFontSize = Math.max(24, Math.round(64 * scale));
+    ctx.font = "bold " + scoreFontSize + "px " + FONT_TITLE;
     ctx.fillStyle = "#2ecc71";
     ctx.shadowColor = "#2ecc71"; ctx.shadowBlur = ysk > 1 ? 30 : 8;
     ctx.fillText(`${displayScores[you]}`, canvas.width / 2 + ysx, yourY + ysy);
@@ -1391,7 +1439,7 @@ function render(now) {
     const osy = osk > 0.5 ? (Math.random() - 0.5) * osk * 2 : 0;
     ctx.save();
     ctx.textAlign = "center";
-    ctx.font = "bold 64px " + FONT_TITLE;
+    ctx.font = "bold " + scoreFontSize + "px " + FONT_TITLE;
     ctx.fillStyle = "#e74c3c";
     ctx.shadowColor = "#e74c3c"; ctx.shadowBlur = osk > 1 ? 30 : 8;
     ctx.fillText(`${displayScores[oppIdx]}`, canvas.width / 2 + osx, oppY + osy);
@@ -1404,28 +1452,95 @@ function render(now) {
     const you = s.you;
     const myReady = s.ready && s.ready[you];
     const oppReady = s.ready && s.ready[1 - you];
-    const bw = 160, bh = 44;
-    const bx = canvas.width - bw - 30;
+    const bw = 160 * scale, bh = 44 * scale;
+    const bx = canvas.width - bw - 30 * scale;
     const by = canvas.height / 2 - bh / 2;
     ctx.fillStyle = myReady ? "#1a6b3a" : "#2ecc71";
     roundRect(bx, by, bw, bh, 8); ctx.fill();
     ctx.fillStyle = myReady ? "#8fbc8f" : "#fff";
-    ctx.font = "bold 18px " + FONT;
+    ctx.font = "bold " + Math.max(14, Math.round(18 * scale)) + "px " + FONT;
     ctx.textAlign = "center";
-    ctx.fillText(myReady ? "Waiting..." : "Play Again", bx + bw / 2, by + bh / 2 + 6);
+    ctx.fillText(myReady ? "Waiting..." : "Play Again", bx + bw / 2, by + bh / 2 + 6 * scale);
     if (!myReady) state._readyBtn = { x: bx, y: by, w: bw, h: bh };
-    ctx.font = "13px " + FONT;
+    ctx.font = Math.max(12, Math.round(13 * scale)) + "px " + FONT;
     ctx.fillStyle = oppReady ? "#2ecc71" : "#888";
-    ctx.fillText(oppReady ? "Opponent is ready" : "Opponent not ready", bx + bw / 2, by + bh + 20);
+    ctx.fillText(oppReady ? "Opponent is ready" : "Opponent not ready", bx + bw / 2, by + bh + 20 * scale);
   }
 
-  // --- Hover info panel (slide from right) ---
-  if (hoverCard) hoverCardLast = hoverCard;
-  const hoverTarget = hoverCard ? 1 : 0;
-  const hoverSpeed = 0.15;
-  hoverSlide += (hoverTarget - hoverSlide) * hoverSpeed;
-  if (Math.abs(hoverSlide - hoverTarget) < 0.01) hoverSlide = hoverTarget;
-  if (hoverSlide > 0.01 && hoverCardLast) drawHoverPanel();
+  // --- Hover info panel (slide from right) — desktop only ---
+  if (!isMobile) {
+    if (hoverCard) hoverCardLast = hoverCard;
+    const hoverTarget = hoverCard ? 1 : 0;
+    const hoverSpeed = 0.15;
+    hoverSlide += (hoverTarget - hoverSlide) * hoverSpeed;
+    if (Math.abs(hoverSlide - hoverTarget) < 0.01) hoverSlide = hoverTarget;
+    if (hoverSlide > 0.01 && hoverCardLast) drawHoverPanel();
+  }
+
+  // --- Mobile: Modifier overlay (centered, larger) ---
+  if (state._modOverlayActive) {
+    const modSrc3 = cinePlaying ? (pendingState || state) : s;
+    const mh3 = modSrc3.modHand || [];
+    // Semi-transparent backdrop
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    // Draw mod cards centered, ~1.5x bigger than mobile size but capped at desktop size
+    const overlayMW = Math.min(MOD_W, mW * 1.5);
+    const overlayMH = Math.min(MOD_H, mH * 1.5);
+    const overlayGap = 12;
+    const overlayTotalW = mh3.length * (overlayMW + overlayGap) - overlayGap;
+    const overlayStartX = (canvas.width - overlayTotalW) / 2;
+    const overlayY = canvas.height / 2 - overlayMH / 2;
+    state._modOverlayRects = [];
+    for (let i = 0; i < mh3.length; i++) {
+      const ox = overlayStartX + i * (overlayMW + overlayGap);
+      drawModCard(ox, overlayY, mh3[i], false, overlayMW, overlayMH);
+      ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2;
+      roundRect(ox - 1, overlayY - 1, overlayMW + 2, overlayMH + 2, 6 * scale); ctx.stroke();
+      state._modOverlayRects.push({ x: ox, y: overlayY, w: overlayMW, h: overlayMH, idx: i });
+    }
+    // Title
+    ctx.fillStyle = "#d4a017"; ctx.textAlign = "center";
+    ctx.font = "bold " + Math.max(14, Math.round(18 * scale)) + "px " + FONT;
+    ctx.fillText("Choose a modifier", canvas.width / 2, overlayY - 16);
+  }
+
+  // --- Mobile: Inspected card overlay ---
+  if (isMobile && inspectedCard) {
+    ctx.fillStyle = "rgba(0,0,0,0.75)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const cx = canvas.width / 2, cy = canvas.height / 2;
+    const isMod = inspectedCard.isMod;
+    const inspW = 160, inspH = isMod ? 225 : 227;
+    const inspR = isMod ? 6 : 9;
+    const img = isMod ? modImages[inspectedCard.card.sprite] : (cardImages[inspectedCard.card.sprite] || modImages[inspectedCard.card.sprite]);
+    if (img && img.complete) clipDraw(cx - inspW / 2, cy - inspH / 2 - 40, inspW, inspH, inspR, img);
+    const desc = isMod ? MOD_DESC[inspectedCard.card.type] : CARD_DESC[inspectedCard.card.type];
+    if (desc) {
+      const ty = cy + inspH / 2 - 30;
+      ctx.textAlign = "center";
+      ctx.font = "bold 18px " + FONT; ctx.fillStyle = "#fff";
+      ctx.fillText(desc.name, cx, ty);
+      if (!isMod && inspectedCard.card.color >= 0) {
+        ctx.font = "13px " + FONT; ctx.fillStyle = "#aaa";
+        ctx.fillText(({ 0: "Renaissance", 1: "Modern", 2: "Exotic" })[inspectedCard.card.color] || "", cx, ty + 18);
+      }
+      if (!isMod) {
+        ctx.font = "bold 14px " + FONT;
+        ctx.fillStyle = inspectedCard.card.value >= 0 ? "#2ecc71" : "#e74c3c";
+        ctx.fillText("Base: " + (inspectedCard.card.value >= 0 ? "+" : "") + inspectedCard.card.value, cx, ty + 36);
+      }
+      ctx.font = "13px " + FONT; ctx.fillStyle = "#ccc"; ctx.textAlign = "center";
+      const descLines = desc.desc.split("\n");
+      let lineY = ty + (isMod ? 24 : 54);
+      for (const line of descLines) {
+        ctx.fillText(line, cx, lineY);
+        lineY += 18;
+      }
+    }
+    ctx.font = "12px " + FONT; ctx.fillStyle = "#888"; ctx.textAlign = "center";
+    ctx.fillText("Tap to dismiss", cx, canvas.height - 30);
+  }
 
   // --- Modifier reveal overlay ---
   if (modRevealCard) {
@@ -1470,14 +1585,14 @@ function render(now) {
             const r = getSlotRect(vr, dSlot);
             ctx.globalAlpha = 0.4;
             ctx.fillStyle = "#000";
-            roundRect(r.x, r.y, CARD_W, CARD_H, CARD_R); ctx.fill();
+            roundRect(r.x, r.y, cW, cH, cR); ctx.fill();
             ctx.globalAlpha = 0.7;
             ctx.strokeStyle = "#e74c3c"; ctx.lineWidth = 3;
             ctx.beginPath();
-            ctx.moveTo(r.x + 10, r.y + 10);
-            ctx.lineTo(r.x + CARD_W - 10, r.y + CARD_H - 10);
-            ctx.moveTo(r.x + CARD_W - 10, r.y + 10);
-            ctx.lineTo(r.x + 10, r.y + CARD_H - 10);
+            ctx.moveTo(r.x + 10 * scale, r.y + 10 * scale);
+            ctx.lineTo(r.x + cW - 10 * scale, r.y + cH - 10 * scale);
+            ctx.moveTo(r.x + cW - 10 * scale, r.y + 10 * scale);
+            ctx.lineTo(r.x + 10 * scale, r.y + cH - 10 * scale);
             ctx.stroke();
             ctx.globalAlpha = 1;
           }
@@ -1488,11 +1603,11 @@ function render(now) {
           if (ov.label !== "discarded") {
             ctx.globalAlpha = 0.2;
             ctx.fillStyle = ov.color === "green" ? "#2ecc71" : "#e74c3c";
-            roundRect(r.x, r.y, CARD_W, CARD_H, CARD_R); ctx.fill();
+            roundRect(r.x, r.y, cW, cH, cR); ctx.fill();
             ctx.globalAlpha = 1;
           }
           if (ov.value !== 0 && ov.label !== "discarded") {
-            drawChipBadge(r.x + CARD_W / 2, r.y - 24, ov.value);
+            drawChipBadge(r.x + cW / 2, r.y - 24 * scale, ov.value);
           }
         }
       }
@@ -1503,7 +1618,7 @@ function render(now) {
   ctx.restore();
 
   // Keep rendering if anything is animating
-  if (tweens.length > 0 || cinePlaying || scoringOverlay || floatingTexts.length > 0 || shakenCard || liftedCard || particles.length > 0 || screenShakeAmount > 0.5 || scoreShake[0] > 0.5 || scoreShake[1] > 0.5 || modRevealCard || modTargeting || (hoverSlide > 0.01 && hoverSlide < 0.99)) {
+  if (tweens.length > 0 || cinePlaying || scoringOverlay || floatingTexts.length > 0 || shakenCard || liftedCard || particles.length > 0 || screenShakeAmount > 0.5 || scoreShake[0] > 0.5 || scoreShake[1] > 0.5 || modRevealCard || modTargeting || inspectedCard || state._modOverlayActive || (hoverSlide > 0.01 && hoverSlide < 0.99)) {
     requestAnimationFrame(render);
   }
 }
@@ -1735,6 +1850,154 @@ canvas.addEventListener("mouseup", (e) => {
 });
 
 // ============================================================
+// TOUCH INPUT
+// ============================================================
+function handleTap(mx, my) {
+  // Ready button
+  if (state._readyBtn && pointInRect(mx, my, state._readyBtn)) {
+    ws.send(JSON.stringify({ type: "ready" }));
+    return;
+  }
+
+  // Skip button
+  if (state._skipBtn && pointInRect(mx, my, state._skipBtn)) {
+    ws.send(JSON.stringify({ type: "skip_modifier" }));
+    return;
+  }
+
+  // If inspected card is showing, dismiss it first, then check if tap was on actionable element
+  if (inspectedCard) {
+    inspectedCard = null;
+    // Still check if tap hit something actionable below
+    // Fall through to other checks
+  }
+
+  // Mobile mod overlay: tap a mod card to start targeting
+  if (state._modOverlayActive && state._modOverlayRects) {
+    const modSrc = cinePlaying ? (pendingState || state) : state;
+    const mh = modSrc.modHand || [];
+    for (const rect of state._modOverlayRects) {
+      if (pointInRect(mx, my, rect)) {
+        startModTargeting(mh[rect.idx]);
+        render();
+        return;
+      }
+    }
+  }
+
+  // Modifier targeting mode
+  if (modTargeting) {
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      for (let sl = 0; sl < 8; sl++) {
+        if (!state.rows[dr][sl]) continue;
+        if (pointInRect(mx, my, getSlotRect(vr, sl))) {
+          if (handleModTargetClick(vr, sl)) return;
+        }
+      }
+    }
+    // Tapped nothing valid — cancel
+    cancelModTargeting();
+    return;
+  }
+
+  // Modifier phase: tap a mod card (non-overlay, i.e. desktop-sized hand)
+  if (isModPhase() && isMyTurn() && !state._modOverlayActive) {
+    for (let i = 0; i < (state.modHand || []).length; i++) {
+      if (pointInRect(mx, my, getModHandRect(i))) {
+        startModTargeting(state.modHand[i]);
+        return;
+      }
+    }
+  }
+
+  // Picking phase
+  if (isPickingPhase() && isMyTurn()) {
+    // If a card is selected, tap a valid slot to place it
+    if (selectedCard) {
+      for (const vr of [0, 2]) {
+        const dr = dataRow(vr);
+        for (let sl = 0; sl < ROW_SLOTS; sl++) {
+          if (state.rows[dr][sl] !== null) continue;
+          if (pointInRect(mx, my, getSlotRect(vr, sl))) {
+            ws.send(JSON.stringify({ type: "place", cardId: selectedCard.card.id, row: dr, slot: sl }));
+            selectedCard = null; render(); return;
+          }
+        }
+      }
+      // Tapped somewhere invalid — deselect
+      selectedCard = null; render(); return;
+    }
+    // Tap a middle card to select it
+    const middleSrc = cinePlaying ? state.middle : state.middle;
+    for (let i = middleSrc.length - 1; i >= 0; i--) {
+      if (pointInRect(mx, my, getMiddleCardRect(i))) {
+        selectedCard = { card: middleSrc[i], index: i };
+        render(); return;
+      }
+    }
+  } else if (selectedCard) {
+    selectedCard = null; render(); return;
+  }
+
+  // Otherwise: inspect card at tap position
+  const found = findCardAt(mx, my);
+  if (found) {
+    inspectedCard = found;
+    render();
+  }
+}
+
+function handleDragDrop(mx, my) {
+  if (!selectedCard) return;
+  // Try to find a valid slot under position
+  for (const vr of [0, 2]) {
+    const dr = dataRow(vr);
+    for (let sl = 0; sl < ROW_SLOTS; sl++) {
+      if (state.rows[dr][sl] !== null) continue;
+      if (pointInRect(mx, my, getSlotRect(vr, sl))) {
+        ws.send(JSON.stringify({ type: "place", cardId: selectedCard.card.id, row: dr, slot: sl }));
+        selectedCard = null; render(); return;
+      }
+    }
+  }
+  // No valid slot — deselect
+  selectedCard = null; render();
+}
+
+canvas.addEventListener("touchstart", (e) => {
+  e.preventDefault();
+  const t = e.touches[0];
+  touchStartX = t.clientX;
+  touchStartY = t.clientY;
+  touchMoved = false;
+  mouseX = t.clientX;
+  mouseY = t.clientY;
+}, { passive: false });
+
+canvas.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+  const t = e.touches[0];
+  const dx = t.clientX - touchStartX, dy = t.clientY - touchStartY;
+  if (Math.abs(dx) > 8 || Math.abs(dy) > 8) touchMoved = true;
+  mouseX = t.clientX;
+  mouseY = t.clientY;
+  if (selectedCard) requestAnimationFrame(render);
+}, { passive: false });
+
+canvas.addEventListener("touchend", (e) => {
+  e.preventDefault();
+  if (cinePlaying) return;
+
+  if (!touchMoved) {
+    handleTap(mouseX, mouseY);
+  } else if (selectedCard) {
+    handleDragDrop(mouseX, mouseY);
+  }
+}, { passive: false });
+
+// ============================================================
 // INIT
 // ============================================================
+recalcScale();
 resize();
