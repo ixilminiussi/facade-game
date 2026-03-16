@@ -93,6 +93,96 @@ const MOD_DESC = {
 };
 
 // ============================================================
+// CLIENT-SIDE SCORING PREVIEW
+// ============================================================
+function sameColorClient(a, b) {
+  if (!a || !b) return false;
+  if (a.type === "chameleon" || b.type === "chameleon") return true;
+  return a.color === b.color;
+}
+
+function resolveCardClient(card, slot, board, opponentBoard) {
+  if (!card) return null;
+  // Covered cards are already furniture — no special resolve needed
+  if (card.type === "mirror") {
+    const facing = opponentBoard[slot];
+    if (!facing || facing.type === "mirror") return { ...card, value: 0, type: "mirror", color: -1 };
+    return { ...card, color: facing.color, value: facing.value, type: facing.type };
+  }
+  return card;
+}
+
+// Returns { slotOverlays: Map<slot, {color, value}>, discardedSlots: Set<slot> } for a given board row
+function previewScoring(board, opponentBoard, hoveredSlot) {
+  const resolved = [];
+  for (let i = 0; i < 8; i++) resolved[i] = resolveCardClient(board[i], i, board, opponentBoard);
+
+  // Find showstopper-discarded slots
+  const discarded = new Set();
+  for (let i = 0; i < 8; i++) {
+    if (!resolved[i] || resolved[i].type !== "showstopper") continue;
+    if (i > 0 && resolved[i - 1] && resolved[i - 1].type !== "showstopper") discarded.add(i - 1);
+    if (i < 7 && resolved[i + 1] && resolved[i + 1].type !== "showstopper") discarded.add(i + 1);
+  }
+
+  const card = resolved[hoveredSlot];
+  if (!card || discarded.has(hoveredSlot)) return { slotOverlays: new Map(), discardedSlots: discarded };
+
+  const overlays = new Map(); // slot → { color: "green"|"red", value: number }
+
+  // Base value on self
+  overlays.set(hoveredSlot, { color: card.value >= 0 ? "green" : "red", value: card.value, label: "base" });
+
+  switch (card.type) {
+    case "cascade": {
+      let chainVal = 0;
+      for (let j = hoveredSlot - 1; j >= 0; j--) {
+        if (discarded.has(j) || !resolved[j]) break;
+        if (sameColorClient(card, resolved[j])) {
+          chainVal++;
+          overlays.set(j, { color: "green", value: chainVal });
+        } else break;
+      }
+      break;
+    }
+    case "ensemble": {
+      for (const n of [hoveredSlot - 1, hoveredSlot + 1]) {
+        if (n < 0 || n >= 8 || discarded.has(n) || !resolved[n]) continue;
+        const match = sameColorClient(card, resolved[n]);
+        overlays.set(n, { color: match ? "green" : "red", value: match ? 2 : -1 });
+      }
+      break;
+    }
+    case "grand": {
+      for (const n of [hoveredSlot - 2, hoveredSlot + 2]) {
+        if (n < 0 || n >= 8 || discarded.has(n) || !resolved[n]) continue;
+        const match = sameColorClient(card, resolved[n]);
+        overlays.set(n, { color: match ? "green" : "red", value: match ? 2 : -1 });
+      }
+      break;
+    }
+    case "showstopper": {
+      for (const n of [hoveredSlot - 1, hoveredSlot + 1]) {
+        if (n < 0 || n >= 8 || !resolved[n] || resolved[n].type === "showstopper") continue;
+        overlays.set(n, { color: "red", value: 0, label: "discarded" });
+      }
+      break;
+    }
+    case "masterpiece": {
+      for (let j = 0; j < 8; j++) {
+        if (j === hoveredSlot || discarded.has(j) || !resolved[j]) continue;
+        if (sameColorClient(card, resolved[j])) {
+          overlays.set(j, { color: "green", value: 1 });
+        }
+      }
+      break;
+    }
+  }
+
+  return { slotOverlays: overlays, discardedSlots: discarded };
+}
+
+// ============================================================
 // IMAGE LOADING
 // ============================================================
 const cardImages = {}, modImages = {};
@@ -227,6 +317,7 @@ function finishCinematic() {
   cineQueue = [];
   landedCards.clear();
   scoringOverlay = null;
+  selectedCard = null;
   liftedCard = null;
   shakenCard = null;
   runningTotal = null;
@@ -242,6 +333,25 @@ function finishCinematic() {
       displayScores[1] = pendingState.scores[1];
     }
     pendingState = null;
+  }
+  // Process any states that arrived while cinematic was playing
+  if (stateQueue.length > 0) {
+    let eventIdx = stateQueue.findIndex(s => s.events && s.events.length > 0);
+    if (eventIdx === -1) {
+      const latest = stateQueue[stateQueue.length - 1];
+      stateQueue = [];
+      processState(latest);
+    } else {
+      if (eventIdx > 0) {
+        const base = stateQueue[eventIdx - 1];
+        state = base;
+        displayDeckCount = base.deck;
+        if (base.scores) { displayScores[0] = base.scores[0]; displayScores[1] = base.scores[1]; }
+      }
+      const next = stateQueue[eventIdx];
+      stateQueue = stateQueue.slice(eventIdx + 1);
+      processState(next);
+    }
   }
 }
 
@@ -267,7 +377,8 @@ let scoreShake = [0, 0];    // shake amount per player
 let displayDeckCount = 0;
 let displayModDeckCount = 0;
 
-let dragging = null, mouseX = 0, mouseY = 0;
+let dragging = null, mouseX = 0, mouseY = 0; // dragging kept for compat but unused
+let selectedCard = null; // { card, index } — card selected for placement via arrow
 let hoverCard = null;
 let hoverCardLast = null;
 let hoverSlide = 0;
@@ -286,25 +397,44 @@ let landedCards = new Map();
 // ============================================================
 // WEBSOCKET
 // ============================================================
-const ws = new WebSocket(`ws://${location.host}/ws?room=default`);
-ws.onmessage = (e) => {
-  const msg = JSON.parse(e.data);
-  if (msg.type !== "state") return;
+let ws;
+let stateQueue = []; // queued states that arrived during a cinematic
 
+function connectWS() {
+  const roomCode = location.pathname.slice(1) || "default";
+  ws = new WebSocket(`ws://${location.host}/ws?room=${roomCode}`);
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.type !== "state") return;
+
+    if (cinePlaying) {
+      stateQueue.push(msg);
+      return;
+    }
+
+    processState(msg);
+  };
+
+  ws.onclose = () => {
+    setTimeout(connectWS, 1500);
+  };
+}
+connectWS();
+
+function processState(msg) {
   const events = msg.events || [];
-  if (events.length > 0 && !cinePlaying) {
+  if (events.length > 0) {
     pendingState = msg;
     buildCinematic(events, msg);
     startCinematic();
     requestAnimationFrame(render);
-  } else if (!cinePlaying) {
-    // Animate middle cards sliding to new centered positions
+  } else {
     const oldMiddle = state.middle || [];
     const newMiddle = msg.middle || [];
     if (oldMiddle.length !== newMiddle.length && newMiddle.length > 0) {
       for (let i = 0; i < newMiddle.length; i++) {
         const card = newMiddle[i];
-        // Find where this card was in the old middle
         const oldIdx = oldMiddle.findIndex(c => c.id === card.id);
         if (oldIdx >= 0) {
           const from = getMiddleCardRect(oldIdx, oldMiddle.length);
@@ -320,7 +450,7 @@ ws.onmessage = (e) => {
     if (msg.scores) { displayScores[0] = msg.scores[0]; displayScores[1] = msg.scores[1]; }
     render();
   }
-};
+}
 
 function startModTargeting(mod) {
   switch (mod.type) {
@@ -377,7 +507,7 @@ function getValidModTargets() {
     for (const vr of [0, 2]) {
       const dr = dataRow(vr);
       for (let s = 0; s < 8; s++) {
-        if (state.rows[dr][s] && !state.rows[dr][s].blanketed) targets.push({ vr, slot: s });
+        if (state.rows[dr][s] && !state.rows[dr][s].covered) targets.push({ vr, slot: s });
       }
     }
   } else if (mt.mod.type === "renovations") {
@@ -554,6 +684,14 @@ function buildCinematic(events, finalState) {
             duration: 350, card,
           });
         }, 450);
+        // Sync placed card into state so scoring lift/shake can find it
+        queueStep(() => {
+          state.rows[serverRow][slot] = card;
+          // Remove from middle
+          const midIdx = state.middle.findIndex(c => c.id === card.id);
+          if (midIdx >= 0) state.middle.splice(midIdx, 1);
+          landedCards.clear();
+        }, 50);
         break;
       }
 
@@ -764,7 +902,7 @@ function dataRow(visualR) {
   return visualR;
 }
 function getRowY(ri) {
-  const gap = 16;
+  const gap = 80; // wide gap between center and player boards
   const totalH = 3 * CARD_H + 2 * gap;
   const top = (canvas.height - totalH) / 2;
   if (ri === 0) return top;
@@ -826,7 +964,7 @@ function clipDraw(x, y, w, h, r, img) {
   ctx.drawImage(img, x, y, w, h); ctx.restore();
 }
 function drawCard(x, y, card, dimmed) {
-  const img = cardImages[card.sprite];
+  const img = cardImages[card.sprite] || modImages[card.sprite];
   ctx.globalAlpha = dimmed ? 0.4 : 1;
   if (img && img.complete) clipDraw(x, y, CARD_W, CARD_H, CARD_R, img);
   else { ctx.fillStyle = "#555"; roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.fill(); }
@@ -851,6 +989,26 @@ function drawSlot(x, y) {
   ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.lineWidth = 2;
   ctx.setLineDash([6, 4]); roundRect(x, y, CARD_W, CARD_H, CARD_R); ctx.stroke();
   ctx.setLineDash([]);
+}
+
+function drawChipBadge(cx, cy, value, labelOverride) {
+  const label = labelOverride || (value >= 0 ? `+${value}` : `${value}`);
+  const chipColor = value >= 0 ? "#2ecc71" : "#e74c3c";
+  const chipDark = value >= 0 ? "#1a9c58" : "#b62d3a";
+  ctx.save();
+  ctx.font = "bold 24px " + FONT_TITLE;
+  const tw = ctx.measureText(label).width + 28;
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  roundRect(cx - tw / 2 + 2, cy - 16 + 2, tw, 34, 8); ctx.fill();
+  ctx.fillStyle = chipDark;
+  roundRect(cx - tw / 2, cy - 16, tw, 34, 8); ctx.fill();
+  ctx.fillStyle = chipColor;
+  roundRect(cx - tw / 2 + 2, cy - 16, tw - 2, 32, 7); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.shadowColor = chipDark; ctx.shadowBlur = 4;
+  ctx.fillText(label, cx, cy + 10);
+  ctx.restore();
 }
 
 function wrapText(text, x, y, maxW, lh) {
@@ -957,42 +1115,10 @@ function render(now) {
 
       drawCard(r.x + dx, r.y + dy, card, false);
 
-      // Draw blanket card face on top of blanketed cards
-      if (card.blanketed === true && card.blanketSprite) {
-        const bImg = modImages[card.blanketSprite];
-        if (bImg && bImg.complete) {
-          ctx.globalAlpha = 0.92;
-          clipDraw(r.x + dx + (CARD_W - MOD_W) / 2, r.y + dy + (CARD_H - MOD_H) / 2, MOD_W, MOD_H, 5, bImg);
-          ctx.globalAlpha = 1;
-        }
-      }
 
       // Running total badge on lifted card (Balatro-style chip)
       if (runningTotal && runningTotal.row === vr && runningTotal.slot === sl) {
-        const bx = r.x + CARD_W / 2;
-        const by = r.y + dy - 24;
-        const val = runningTotal.value;
-        const label = val >= 0 ? `+${val}` : `${val}`;
-        const chipColor = val >= 0 ? "#2ecc71" : "#e74c3c";
-        const chipDark = val >= 0 ? "#1a9c58" : "#b62d3a";
-
-        ctx.save();
-        ctx.font = "bold 24px " + FONT_TITLE;
-        const tw3 = ctx.measureText(label).width + 28;
-        // Chip shadow
-        ctx.fillStyle = "rgba(0,0,0,0.5)";
-        roundRect(bx - tw3 / 2 + 2, by - 16 + 2, tw3, 34, 8); ctx.fill();
-        // Chip body
-        ctx.fillStyle = chipDark;
-        roundRect(bx - tw3 / 2, by - 16, tw3, 34, 8); ctx.fill();
-        ctx.fillStyle = chipColor;
-        roundRect(bx - tw3 / 2 + 2, by - 16, tw3 - 2, 32, 7); ctx.fill();
-        // Text
-        ctx.fillStyle = "#fff";
-        ctx.textAlign = "center";
-        ctx.shadowColor = chipDark; ctx.shadowBlur = 4;
-        ctx.fillText(label, bx, by + 10);
-        ctx.restore();
+        drawChipBadge(r.x + CARD_W / 2, r.y + dy - 24, runningTotal.value);
       }
     }
   }
@@ -1053,7 +1179,6 @@ function render(now) {
   const middleSrc = cinePlaying ? state.middle : s.middle;
   // Filter to only visible cards (not being tweened, not landed)
   const visibleMiddle = middleSrc.filter(card => {
-    if (dragging && dragging.card.id === card.id) return false;
     if (tweenIds.has(card.id)) return false;
     if (landedCards.has(card.id)) return false;
     return true;
@@ -1061,7 +1186,14 @@ function render(now) {
   for (let i = 0; i < visibleMiddle.length; i++) {
     const card = visibleMiddle[i];
     const r = getMiddleCardRect(i, visibleMiddle.length);
-    drawCard(r.x, r.y, card, cinePlaying || !isMyTurn() || isModPhase());
+    const isSelected = selectedCard && selectedCard.card.id === card.id;
+    const dimmed = cinePlaying || !isMyTurn() || isModPhase();
+    drawCard(r.x, r.y, card, dimmed);
+    // Highlight selected card
+    if (isSelected) {
+      ctx.strokeStyle = "#2ecc71"; ctx.lineWidth = 3;
+      roundRect(r.x - 2, r.y - 2, CARD_W + 4, CARD_H + 4, CARD_R + 2); ctx.stroke();
+    }
   }
 
   // --- Discard pile ---
@@ -1078,19 +1210,57 @@ function render(now) {
     ctx.fillText("discard", dr.x + CARD_W / 2 + Math.min(disc.length, 10), dr.y + CARD_H + 14);
   }
 
-  // --- Drop zone highlights ---
-  if (dragging) {
+  // --- Arrow targeting for card placement ---
+  if (selectedCard) {
+    const selIdx = visibleMiddle.findIndex(c => c.id === selectedCard.card.id);
+    const fromRect = selIdx >= 0 ? getMiddleCardRect(selIdx, visibleMiddle.length) : getMiddleCardRect(selectedCard.index);
+    const fromX = fromRect.x + CARD_W / 2;
+    const fromY = fromRect.y + CARD_H / 2;
+
+    // Highlight valid drop slots
+    let hoverSlot = null;
     for (const vr of [0, 2]) {
       const dr = dataRow(vr);
       for (let sl = 0; sl < ROW_SLOTS; sl++) {
         if (s.rows[dr][sl] !== null) continue;
         const r = getSlotRect(vr, sl);
         const hover = pointInRect(mouseX, mouseY, r);
+        if (hover) hoverSlot = r;
         ctx.fillStyle = hover ? "rgba(46,204,113,0.35)" : "rgba(255,255,255,0.06)";
         roundRect(r.x, r.y, r.w, r.h, CARD_R); ctx.fill();
       }
     }
-    drawCard(dragging.x - dragging.offsetX, dragging.y - dragging.offsetY, dragging.card, false);
+
+    // Draw curved arrow from card to mouse
+    const toX = mouseX, toY = mouseY;
+    const dx = toX - fromX, dy = toY - fromY;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist > 20) {
+      const angle = Math.atan2(dy, dx);
+      const headLen = 30;
+      const midX = (fromX + toX) / 2, midY = (fromY + toY) / 2;
+      const bulge = dist * 0.2;
+      const cpX = midX, cpY = midY - bulge;
+
+      // Arrow shaft — thick solid curved line
+      const col = hoverSlot ? "#2ecc71" : "rgba(255,255,255,0.6)";
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 10;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(fromX, fromY);
+      ctx.quadraticCurveTo(cpX, cpY, toX - Math.cos(angle) * headLen, toY - Math.sin(angle) * headLen);
+      ctx.stroke();
+
+      // Arrowhead
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(toX, toY);
+      ctx.lineTo(toX - headLen * Math.cos(angle - 0.4), toY - headLen * Math.sin(angle - 0.4));
+      ctx.lineTo(toX - headLen * Math.cos(angle + 0.4), toY - headLen * Math.sin(angle + 0.4));
+      ctx.closePath();
+      ctx.fill();
+    }
   }
 
   // --- Landed cards (finished tweens, still during cinematic) ---
@@ -1118,16 +1288,17 @@ function render(now) {
     ctx.globalAlpha = 1;
   }
 
-  // --- Modifier hand (bottom) ---
-  if (!cinePlaying && s.modHand && s.modHand.length > 0) {
-    ctx.fillStyle = "rgba(255,255,255,0.3)"; ctx.font = "12px " + FONT + ""; ctx.textAlign = "center";
-    const lbl = isModPhase() && isMyTurn() ? "Click a modifier to play (right-click to inspect)" : "Your modifiers (right-click to inspect)";
-    ctx.fillText(lbl, canvas.width / 2, canvas.height - MOD_H - 28);
-    for (let i = 0; i < s.modHand.length; i++) {
-      const r = getModHandRect(i);
-      const hl = isModPhase() && isMyTurn();
-      drawModCard(r.x, r.y, s.modHand[i], !hl);
-      if (hl) { ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2; roundRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 6); ctx.stroke(); }
+  // --- Modifier hand (bottom) — visible even during cinematics ---
+  {
+    const modSrc = cinePlaying ? (pendingState || state) : s;
+    const mh = modSrc.modHand || [];
+    if (mh.length > 0) {
+      for (let i = 0; i < mh.length; i++) {
+        const r = getModHandRect(i, mh.length);
+        const hl = !cinePlaying && isModPhase() && isMyTurn();
+        drawModCard(r.x, r.y, mh[i], cinePlaying || !hl);
+        if (hl) { ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2; roundRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 6); ctx.stroke(); }
+      }
     }
   }
 
@@ -1144,11 +1315,15 @@ function render(now) {
   }
 
   // Opponent mod count
-  if (!cinePlaying && s.opponentModCount > 0) {
-    const omr = getOpponentModRect();
-    for (let i = Math.min(s.opponentModCount - 1, 2); i >= 0; i--) drawModBack(omr.x - i * 3, omr.y - i * 3);
-    ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
-    ctx.fillText(`${s.opponentModCount} mod${s.opponentModCount > 1 ? "s" : ""}`, omr.x + MOD_W / 2, omr.y + MOD_H + 14);
+  {
+    const modSrc2 = cinePlaying ? (pendingState || state) : s;
+    const omc = modSrc2.opponentModCount || 0;
+    if (omc > 0) {
+      const omr = getOpponentModRect();
+      for (let i = Math.min(omc - 1, 2); i >= 0; i--) drawModBack(omr.x - i * 3, omr.y - i * 3);
+      ctx.fillStyle = "#aaa"; ctx.font = "bold 11px " + FONT + ""; ctx.textAlign = "center";
+      ctx.fillText(`${omc} mod${omc > 1 ? "s" : ""}`, omr.x + MOD_W / 2, omr.y + MOD_H + 14);
+    }
   }
 
   // --- Floating texts ---
@@ -1223,6 +1398,27 @@ function render(now) {
     ctx.restore();
   }
 
+  // --- Ready button (game over) ---
+  state._readyBtn = null;
+  if (!cinePlaying && s.phase === "done") {
+    const you = s.you;
+    const myReady = s.ready && s.ready[you];
+    const oppReady = s.ready && s.ready[1 - you];
+    const bw = 160, bh = 44;
+    const bx = canvas.width - bw - 30;
+    const by = canvas.height / 2 - bh / 2;
+    ctx.fillStyle = myReady ? "#1a6b3a" : "#2ecc71";
+    roundRect(bx, by, bw, bh, 8); ctx.fill();
+    ctx.fillStyle = myReady ? "#8fbc8f" : "#fff";
+    ctx.font = "bold 18px " + FONT;
+    ctx.textAlign = "center";
+    ctx.fillText(myReady ? "Waiting..." : "Play Again", bx + bw / 2, by + bh / 2 + 6);
+    if (!myReady) state._readyBtn = { x: bx, y: by, w: bw, h: bh };
+    ctx.font = "13px " + FONT;
+    ctx.fillStyle = oppReady ? "#2ecc71" : "#888";
+    ctx.fillText(oppReady ? "Opponent is ready" : "Opponent not ready", bx + bw / 2, by + bh + 20);
+  }
+
   // --- Hover info panel (slide from right) ---
   if (hoverCard) hoverCardLast = hoverCard;
   const hoverTarget = hoverCard ? 1 : 0;
@@ -1258,6 +1454,50 @@ function render(now) {
 
   // Particles on top of everything
   drawParticles();
+
+  // --- Scoring preview overlay on hover (above everything) ---
+  if (!cinePlaying && hoverCard && !hoverCard.isMod && !modTargeting) {
+    for (const vr of [0, 2]) {
+      const dr = dataRow(vr);
+      for (let sl = 0; sl < ROW_SLOTS; sl++) {
+        const card = s.rows[dr] ? s.rows[dr][sl] : null;
+        if (!card || card.id !== hoverCard.card.id) continue;
+        const oppDr = dr === 0 ? 2 : 0;
+        const preview = previewScoring(s.rows[dr], s.rows[oppDr], sl);
+
+        for (const dSlot of preview.discardedSlots) {
+          if (s.rows[dr][dSlot]) {
+            const r = getSlotRect(vr, dSlot);
+            ctx.globalAlpha = 0.4;
+            ctx.fillStyle = "#000";
+            roundRect(r.x, r.y, CARD_W, CARD_H, CARD_R); ctx.fill();
+            ctx.globalAlpha = 0.7;
+            ctx.strokeStyle = "#e74c3c"; ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(r.x + 10, r.y + 10);
+            ctx.lineTo(r.x + CARD_W - 10, r.y + CARD_H - 10);
+            ctx.moveTo(r.x + CARD_W - 10, r.y + 10);
+            ctx.lineTo(r.x + 10, r.y + CARD_H - 10);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+        }
+
+        for (const [oSlot, ov] of preview.slotOverlays) {
+          const r = getSlotRect(vr, oSlot);
+          if (ov.label !== "discarded") {
+            ctx.globalAlpha = 0.2;
+            ctx.fillStyle = ov.color === "green" ? "#2ecc71" : "#e74c3c";
+            roundRect(r.x, r.y, CARD_W, CARD_H, CARD_R); ctx.fill();
+            ctx.globalAlpha = 1;
+          }
+          if (ov.value !== 0 && ov.label !== "discarded") {
+            drawChipBadge(r.x + CARD_W / 2, r.y - 24, ov.value);
+          }
+        }
+      }
+    }
+  }
 
   // Close screen shake transform
   ctx.restore();
@@ -1400,6 +1640,12 @@ canvas.addEventListener("mousedown", (e) => {
   if (cinePlaying) return;
   const mx = e.clientX, my = e.clientY;
 
+  // Ready button
+  if (state._readyBtn && pointInRect(mx, my, state._readyBtn)) {
+    ws.send(JSON.stringify({ type: "ready" }));
+    return;
+  }
+
   // Cancel targeting on right-click
   if (modTargeting && e.button === 2) { cancelModTargeting(); return; }
 
@@ -1432,13 +1678,32 @@ canvas.addEventListener("mousedown", (e) => {
   }
 
   if (isPickingPhase() && isMyTurn() && e.button === 0) {
+    // If a card is already selected, clicking a valid slot places it
+    if (selectedCard) {
+      for (const vr of [0, 2]) {
+        const dr = dataRow(vr);
+        for (let sl = 0; sl < ROW_SLOTS; sl++) {
+          if (state.rows[dr][sl] !== null) continue;
+          if (pointInRect(mx, my, getSlotRect(vr, sl))) {
+            ws.send(JSON.stringify({ type: "place", cardId: selectedCard.card.id, row: dr, slot: sl }));
+            selectedCard = null; canvas.style.cursor = "default"; render(); return;
+          }
+        }
+      }
+      // Clicked somewhere invalid — deselect
+      selectedCard = null; render(); return;
+    }
+    // Click a middle card to select it
     for (let i = state.middle.length - 1; i >= 0; i--) {
       const r = getMiddleCardRect(i);
       if (pointInRect(mx, my, r)) {
-        dragging = { card: state.middle[i], offsetX: mx - r.x, offsetY: my - r.y, x: mx, y: my };
-        canvas.style.cursor = "grabbing"; return;
+        selectedCard = { card: state.middle[i], index: i };
+        render(); return;
       }
     }
+  } else if (selectedCard) {
+    // Clicking outside picking context deselects
+    selectedCard = null; render();
   }
 });
 
@@ -1446,34 +1711,27 @@ canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); });
 
 canvas.addEventListener("mousemove", (e) => {
   mouseX = e.clientX; mouseY = e.clientY;
-  if (dragging) { dragging.x = mouseX; dragging.y = mouseY; render(); return; }
+  if (selectedCard) { requestAnimationFrame(render); }
   if (cinePlaying) { canvas.style.cursor = "default"; return; }
+  if (state._readyBtn && pointInRect(mouseX, mouseY, state._readyBtn)) { canvas.style.cursor = "pointer"; return; }
   if (state._skipBtn && pointInRect(mouseX, mouseY, state._skipBtn)) { canvas.style.cursor = "pointer"; return; }
   if (isModPhase() && isMyTurn()) for (let i = 0; i < (state.modHand || []).length; i++)
     if (pointInRect(mouseX, mouseY, getModHandRect(i))) { canvas.style.cursor = "pointer"; return; }
-  if (isPickingPhase() && isMyTurn()) for (let i = 0; i < state.middle.length; i++)
-    if (pointInRect(mouseX, mouseY, getMiddleCardRect(i))) { canvas.style.cursor = "grab"; return; }
-  const found = findCardAt(mouseX, mouseY);
+  let overMiddle = false;
+  if (isPickingPhase() && isMyTurn() && !selectedCard) for (let i = 0; i < state.middle.length; i++)
+    if (pointInRect(mouseX, mouseY, getMiddleCardRect(i))) { overMiddle = true; break; }
+  const found = selectedCard ? null : findCardAt(mouseX, mouseY);
   const changed = (found && !hoverCard) || (!found && hoverCard) || (found && hoverCard && found.card.id !== hoverCard.card.id);
   hoverCard = found;
   if (changed) requestAnimationFrame(render);
-  canvas.style.cursor = found ? "help" : "default";
+  canvas.style.cursor = selectedCard ? "crosshair" : overMiddle ? "pointer" : found ? "help" : "default";
 });
 
+// Right-click cancels card selection
 canvas.addEventListener("mouseup", (e) => {
-  if (!dragging) return;
-  for (const vr of [0, 2]) {
-    const dr = dataRow(vr);
-    for (let sl = 0; sl < ROW_SLOTS; sl++) {
-      if (state.rows[dr][sl] !== null) continue;
-      if (pointInRect(e.clientX, e.clientY, getSlotRect(vr, sl))) {
-        // Send data row to server
-        ws.send(JSON.stringify({ type: "place", cardId: dragging.card.id, row: dr, slot: sl }));
-        dragging = null; canvas.style.cursor = "default"; render(); return;
-      }
-    }
+  if (e.button === 2 && selectedCard) {
+    selectedCard = null; render();
   }
-  dragging = null; canvas.style.cursor = "default"; render();
 });
 
 // ============================================================

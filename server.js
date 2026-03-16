@@ -80,6 +80,7 @@ function createRoom() {
     events: [],
     scores: [0, 0],         // cumulative scores [p1, p2]
     lastRoundScores: null,   // detailed breakdown from last scoring
+    ready: [false, false],   // rematch ready state
   };
 }
 
@@ -127,7 +128,7 @@ function sameColor(a, b) {
 function resolveCard(card, slot, board, opponentBoard) {
   if (!card) return null;
   // Blanketed cards are nullified
-  if (card.blanketed) return { ...card, value: 0, type: "blanketed", color: -2 };
+  // Covered cards are already replaced with furniture — no special resolve needed
   if (card.type === "mirror") {
     const facing = opponentBoard[slot];
     if (!facing || facing.type === "mirror") return { ...card, _resolved: true, value: 0, type: "mirror", color: -1 };
@@ -323,6 +324,7 @@ function broadcastState(room) {
       opponentModCount: playerIndex >= 0 && playerIndex < 2
         ? room.modHands[1 - playerIndex].length : 0,
       scores: room.scores,
+      ready: room.ready,
       events: room.events.map(e => {
         // Personalize deal_modifiers event per player
         if (e.type === "deal_modifiers") {
@@ -347,8 +349,23 @@ const MIME = {
 };
 const publicDir = path.join(__dirname, "public");
 
+const ROOM_RE = /^\/([A-Za-z]{5})$/;
+
 const server = http.createServer((req, res) => {
-  let filePath = req.url === "/" ? "/index.html" : req.url;
+  const parsed = new URL(req.url, `http://${req.headers.host}`);
+  const pathname = parsed.pathname;
+
+  // Room code in URL → serve the game page
+  if (ROOM_RE.test(pathname)) {
+    return fs.readFile(path.join(publicDir, "index.html"), (err, data) => {
+      if (err) { res.writeHead(500); res.end("Error"); return; }
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(data);
+    });
+  }
+
+  // Root → lobby
+  let filePath = pathname === "/" ? "/lobby.html" : pathname;
   const full = path.join(publicDir, filePath);
   const ext = path.extname(full);
   fs.readFile(full, (err, data) => {
@@ -442,7 +459,8 @@ wss.on("connection", (ws, req) => {
           if (slot < 0 || slot >= 8 || !room.rows[row][slot]) return;
           // Mark card as blanketed (nullify it — store original for display)
           const original = room.rows[row][slot];
-          room.rows[row][slot] = { ...original, blanketed: true, blanketSprite: modCard.sprite, originalType: original.type, type: "blanketed", value: 0, color: -2 };
+          // Replace the card entirely with a cover furniture card
+          room.rows[row][slot] = { id: original.id, type: "furniture", value: 1, color: -1, sprite: modCard.sprite, covered: true };
           effectEvent = { type: "modifier_effect", modType: "blanket", card: modCard, player: playerIndex,
             row, slot, target: original };
           break;
@@ -509,6 +527,42 @@ wss.on("connection", (ws, req) => {
       room.modTurnDone[playerIndex] = true;
       advanceModifierPhase(room);
       broadcastState(room);
+    }
+
+    if (msg.type === "ready" && room.phase === "done") {
+      room.ready[playerIndex] = true;
+      if (room.ready[0] && room.ready[1]) {
+        const fullDeck = shuffle(makeFurnitureDeck());
+        const removedFurniture = fullDeck.splice(0, 3);
+        const fullModDeck = shuffle(makeModifierDeck());
+        const removedModifier = fullModDeck.splice(0, 1);
+        room.deck = fullDeck;
+        room.removedFurniture = removedFurniture;
+        room.removedModifier = removedModifier;
+        room.modHands = [fullModDeck.splice(0, 3), fullModDeck.splice(0, 3)];
+        room.rows = [Array(8).fill(null), [], Array(8).fill(null)];
+        room.middle = [];
+        room.discard = [];
+        room.phase = "waiting";
+        room.round = 0;
+        room.turnInRound = 0;
+        room.startingPlayer = 0;
+        room.modTurnDone = [false, false];
+        room.events = [];
+        room.scores = [0, 0];
+        room.lastRoundScores = null;
+        room.ready = [false, false];
+        room.events.push(
+          { type: "shuffle_deck" },
+          { type: "remove_cards", cards: room.removedFurniture },
+          { type: "shuffle_modifiers" },
+          { type: "remove_modifier", card: room.removedModifier[0] },
+          { type: "deal_modifiers" },
+        );
+        startRound(room);
+      }
+      broadcastState(room);
+      return;
     }
 
     if (msg.type === "skip_modifier" && room.phase === "modifiers") {
